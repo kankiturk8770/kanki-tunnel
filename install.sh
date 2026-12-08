@@ -35,6 +35,10 @@ AGENT_UNIT=kanki-tunnel-agent.service
 CONNECT_TIMEOUT=20
 DOWNLOAD_TIMEOUT=300
 
+# URL patterns (in a variable: inside [[ =~ ]] a backslash in a bracket is a plain character, so "\]" closed the
+# bracket early and every address was refused). "]" first in a bracket is a literal "]".
+HTTPS_HOST_PORT='^https://[]A-Za-z0-9.:[-]+:[0-9]{1,5}$'
+IP_PORT='^[]0-9A-Fa-f.:[]+:[0-9]{1,5}$'
 info() { printf '[*] %s\n' "$*"; }
 ok() { printf '[ok] %s\n' "$*"; }
 die() {
@@ -249,8 +253,8 @@ cmd_controller() {
   public="$(flag --public-url "$@")"
   listen="$(flag --listen "$@")"
   listen="${listen:-0.0.0.0:7443}"
-  [[ "$public" =~ ^https://[A-Za-z0-9.:\[\]-]+:[0-9]{1,5}$ ]] || die "--public-url https://HOST:PORT is required"
-  [[ "$listen" =~ ^[0-9A-Fa-f.:\[\]]+:[0-9]{1,5}$ ]] || die "--listen must be ip:port"
+  [[ "$public" =~ $HTTPS_HOST_PORT ]] || die "--public-url https://HOST:PORT is required"
+  [[ "$listen" =~ $IP_PORT ]] || die "--listen must be ip:port"
   need_root
   place_program
   if ! id -u "$SVC_USER" >/dev/null 2>&1; then
@@ -294,7 +298,7 @@ cmd_agent() {
   url="$(flag --url "$@")"
   pin="$(flag --pin "$@")"
   join="$(flag --join "$@")"
-  [[ "$url" =~ ^https://[A-Za-z0-9.:\[\]-]+:[0-9]{1,5}$ ]] || die "--url https://HOST:PORT is required"
+  [[ "$url" =~ $HTTPS_HOST_PORT ]] || die "--url https://HOST:PORT is required"
   [[ "$pin" =~ ^[0-9A-Fa-f:]{64,95}$ ]] || die "--pin (the controller's sha256 pin) is required"
   [[ "$join" =~ ^kt1\.[a-z0-9][a-z0-9-]{0,31}\.[A-Za-z0-9_-]{32}$ ]] || die "--join (a join token from the panel) is required"
   need_root
