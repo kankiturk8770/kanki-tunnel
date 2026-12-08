@@ -382,6 +382,19 @@ impl Session {
 }
 
 /// How long a dead link may take to close its socket gracefully
+/// Returns once the session is dead, also when it died before this task subscribed (`changed` alone only sees
+/// a kill that comes later, and a link killed as it came up kept its connection open)
+async fn died(dead: &mut watch::Receiver<bool>) {
+    loop {
+        if *dead.borrow_and_update() {
+            return;
+        }
+        if dead.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 async fn writer(s: Arc<Session>, mut tx: Tx, mut out_rx: mpsc::Receiver<Vec<u8>>) {
@@ -395,7 +408,7 @@ async fn writer(s: Arc<Session>, mut tx: Tx, mut out_rx: mpsc::Receiver<Vec<u8>>
                 }
                 s.last_tx.store(now_ms(), Ordering::Relaxed);
             }
-            _ = dead.changed() => break,
+            _ = died(&mut dead) => break,
         }
     }
     s.kill();
@@ -413,7 +426,7 @@ async fn reader(s: Arc<Session>, mut rx: Rx) {
     loop {
         let r = tokio::select! {
             r = rx.recv() => r,
-            _ = dead.changed() => break,
+            _ = died(&mut dead) => break,
         };
         let Ok(f) = r else { break };
         if f.len() < 5 {
@@ -435,7 +448,7 @@ async fn lane_reader(
     loop {
         let w = tokio::select! {
             w = inbox.recv() => w,
-            _ = dead.changed() => break,
+            _ = died(&mut dead) => break,
         };
         let Some(w) = w else { break };
         let Some(f) = lane.open(&w) else { continue };
@@ -563,7 +576,7 @@ async fn keepalive(s: Arc<Session>) {
     loop {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(8)) => {}
-            _ = dead.changed() => return,
+            _ = died(&mut dead) => return,
         }
         if !s.is_alive() {
             return;
@@ -765,7 +778,7 @@ async fn exit_flow(
                     }
                 }
             },
-            _ = dead.changed() => break,
+            _ = died(&mut dead) => break,
         }
     }
     forget_flow(&s, id, gen);
@@ -815,7 +828,7 @@ async fn pipe(
         loop {
             let n = tokio::select! {
                 res = r.read(&mut buf) => match res { Ok(0) | Err(_) => break, Ok(n) => n },
-                _ = dead.changed() => break,
+                _ = died(&mut dead) => break,
             };
             match credit.acquire_many(n as u32).await {
                 Ok(p) => p.forget(),
@@ -837,7 +850,7 @@ async fn pipe(
             // 3.85: a user that stopped reading no longer holds the stream once the link is gone
             let wrote = tokio::select! {
                 r = w.write_all(&d) => r.is_ok(),
-                _ = dead.changed() => false,
+                _ = died(&mut dead) => false,
             };
             queued.fetch_sub(n, Ordering::Relaxed);
             if !wrote {
@@ -887,6 +900,20 @@ mod tests {
             .unwrap()
             .extend(allowed.iter().map(|x| x.to_string()));
         (Session::start_with(etx, erx, false, shared, None), ctx, crx)
+    }
+
+    /// A session killed before its tasks first ran (a link that came up as the tunnel stopped) still closes its
+    /// connection: the tasks see the kill that came before they subscribed, so the other side is not left with
+    /// a link nobody serves. Single-threaded: nothing runs between the start and the kill.
+    #[tokio::test]
+    async fn a_session_killed_before_its_tasks_ran_still_closes_the_link() {
+        let (s, _ctx, mut crx) = exit_and_raw(&[]).await;
+        s.kill();
+        let gone = tokio::time::timeout(CLOSE_TIMEOUT * 3, async {
+            while crx.recv().await.is_ok() {}
+        })
+        .await;
+        assert!(gone.is_ok(), "the killed side kept the link open");
     }
 
     /// the next frame of type `t` from the exit within `ms`
