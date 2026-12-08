@@ -247,7 +247,8 @@ cmd_controller() {
   echo
   echo "  URL:      ${public}"
   echo "  pin:      ${pin}"
-  echo "  API key:  in ${CTL_ENV} (KT_API_KEY); give the panel TUNNEL_API_URL, TUNNEL_API_KEY and TUNNEL_API_PIN"
+  echo "  API key:  in ${CTL_ENV} (KT_API_KEY=...; show it with: sudo grep KT_API_KEY ${CTL_ENV})"
+  echo "  panel:    Tunnels > ... > Tunnel controller: this URL, the API key and the pin"
   echo "  firewall: open the controller's port (${listen##*:}/tcp) for the panel and the agents"
 }
 

@@ -308,9 +308,13 @@ impl Raw {
 }
 
 /// a send error that only means "this packet is lost": a full buffer, or a transient ICMP report
+/// A send or receive error that lost one packet, not the socket. EPERM on a raw socket that is already open is
+/// netfilter's verdict on that one packet: conntrack drops the loser when two packets of a new flow are sent at
+/// once from two threads (`insert_failed`), and a firewall rule may drop one. The next packet goes through, and
+/// KCP sends the lost one again; ending the sender there left the link up but deaf until it timed out.
 fn dropped(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::WouldBlock
-        || e.raw_os_error() == Some(libc::ENOBUFS)
+        || matches!(e.raw_os_error(), Some(libc::ENOBUFS) | Some(libc::EPERM))
         || super::dgram::transient(e)
 }
 
@@ -1195,6 +1199,18 @@ mod tests {
 
     /// 3.85: the sender and the receiver move their own numbers: no acknowledgement is undone by a send, and
     /// every byte sent moves the sequence number once
+    /// A packet netfilter drops (EPERM: conntrack's insert race, a firewall rule) is one lost packet: the sender
+    /// goes on. A real socket failure still ends it.
+    #[test]
+    fn a_packet_the_firewall_drops_does_not_end_the_link() {
+        let e = |n| std::io::Error::from_raw_os_error(n);
+        assert!(dropped(&e(libc::EPERM)));
+        assert!(dropped(&e(libc::ENOBUFS)));
+        assert!(dropped(&e(libc::EAGAIN)));
+        assert!(!dropped(&e(libc::EBADF)));
+        assert!(!dropped(&e(libc::EINVAL)));
+    }
+
     #[test]
     fn sending_never_undoes_an_acknowledgement() {
         let c = Arc::new(FtConn {
