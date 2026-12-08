@@ -42,6 +42,43 @@ die() {
   exit 1
 }
 
+
+# Kernel network settings for the cores (one file, written whole on every install/update):
+#   UDP (WireGuard, AmneziaWG, Hysteria2): a deeper receive queue and bigger socket buffers, so a burst of
+#   packets waits instead of being dropped; conntrack sized for many users (the isolation rules track every
+#   VPN connection); TCP (Xray, tunnels): fq + BBR when the kernel has it.
+tune_net(){
+  local f=/etc/sysctl.d/99-kanki.conf tmp
+  tmp="$(mktemp)"
+  local k
+  # built into some kernels, a module in others: load it only when its settings are not there yet
+  [ -e /proc/sys/net/netfilter/nf_conntrack_max ] || modprobe nf_conntrack \
+    || die "the nf_conntrack kernel module is missing (the firewall rules need it)"
+  grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control || modprobe tcp_bbr \
+    || info "no BBR module: TCP keeps its default congestion control"
+  printf '%s\n' \
+    net.ipv4.ip_forward=1 \
+    net.core.netdev_max_backlog=16384 \
+    net.core.rmem_default=1048576 \
+    net.core.wmem_default=1048576 \
+    net.core.rmem_max=16777216 \
+    net.core.wmem_max=16777216 \
+    net.ipv4.udp_rmem_min=16384 \
+    net.ipv4.udp_wmem_min=16384 \
+    net.netfilter.nf_conntrack_max=1048576 > "$tmp"
+  # only what this kernel takes (no IPv6, no fq or no BBR is not an error): each one is tried first
+  for k in net.ipv6.conf.all.forwarding=1 net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr; do
+    if sysctl -q -w "$k" >/dev/null; then
+      echo "$k" >> "$tmp"
+    else
+      info "this kernel does not take $k: left out"
+    fi
+  done
+  install -m 644 "$tmp" "$f"
+  rm -f "$tmp"
+  sysctl -q -p "$f" || die "the network settings in $f were not applied"
+}
+
 TMP="$(mktemp -d)"
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
@@ -265,6 +302,7 @@ cmd_agent() {
   install -d -m 0755 -o root -g root "$ETC"
   install -d -m 0755 -o root -g root "$LIB"
   "$BIN" enroll --url "$url" --pin "$pin" --join "$join"
+  tune_net
   write_agent_unit
   systemctl daemon-reload
   systemctl enable "$AGENT_UNIT" >/dev/null
