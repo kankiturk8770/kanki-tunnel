@@ -99,18 +99,18 @@ fn err(code: StatusCode, msg: impl Into<String>) -> Response {
 async fn blocking<T: Send + 'static>(
     ctl: &Arc<Ctl>,
     f: impl FnOnce(&mut rusqlite::Connection) -> db::Res<T> + Send + 'static,
-) -> Result<T, Response> {
+) -> Result<T, Box<Response>> {
     let d = ctl.db.clone();
     match tokio::task::spawn_blocking(move || d.with(f)).await {
         Ok(Ok(v)) => Ok(v),
-        Ok(Err(DbError::Refused(m))) => Err(err(StatusCode::CONFLICT, m)),
+        Ok(Err(DbError::Refused(m))) => Err(berr(StatusCode::CONFLICT, m)),
         Ok(Err(e)) => {
             eprintln!("controller: {}", e);
-            Err(err(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
+            Err(berr(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
         }
         Err(e) => {
             eprintln!("controller: database task: {}", e);
-            Err(err(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
+            Err(berr(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
         }
     }
 }
@@ -176,7 +176,7 @@ async fn agent_auth(
     method: &str,
     path: &str,
     body: &[u8],
-) -> Result<String, Response> {
+) -> Result<String, Box<Response>> {
     let hv = |k: &str| {
         h.get(k)
             .and_then(|v| v.to_str().ok())
@@ -189,14 +189,14 @@ async fn agent_auth(
         hv(api::H_NONCE),
         hv(api::H_SIG),
     );
-    let unauthorized = || err(StatusCode::UNAUTHORIZED, "unauthorized");
+    let unauthorized = || berr(StatusCode::UNAUTHORIZED, "unauthorized");
     if !api::id_ok(&id) || nonce.len() < 16 || nonce.len() > 64 || sig.len() != 64 {
         return Err(unauthorized());
     }
     let ts: i64 = ts.parse().map_err(|_| unauthorized())?;
     let now = (ctl.now)();
     if (now - ts).abs() > api::SIG_WINDOW_SECS {
-        return Err(err(
+        return Err(berr(
             StatusCode::UNAUTHORIZED,
             "the request's time is too far from the controller's clock",
         ));
@@ -281,7 +281,7 @@ async fn agents_list(
                 .collect::<Vec<_>>(),
         )
         .into_response(),
-        Err(r) => r,
+        Err(r) => *r,
     }
 }
 
@@ -399,14 +399,14 @@ async fn agent_add(
                 .into_response()
         }
         Ok(None) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
-        Err(r) => r,
+        Err(r) => *r,
     }
 }
 
-async fn find_agent(ctl: &Arc<Ctl>, key: String) -> Result<Agent, Response> {
+async fn find_agent(ctl: &Arc<Ctl>, key: String) -> Result<Agent, Box<Response>> {
     match blocking(ctl, move |c| db::agent_by_key(c, &key)).await? {
         Some(a) => Ok(a),
-        None => Err(err(StatusCode::NOT_FOUND, "no such agent")),
+        None => Err(berr(StatusCode::NOT_FOUND, "no such agent")),
     }
 }
 
@@ -421,11 +421,11 @@ async fn agent_get(
     }
     let a = match find_agent(&ctl, key).await {
         Ok(a) => a,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     match blocking(&ctl, |c| db::tunnels(c)).await {
         Ok(t) => Json(agent_json(&ctl, &a, &t)).into_response(),
-        Err(r) => r,
+        Err(r) => *r,
     }
 }
 
@@ -450,7 +450,7 @@ async fn agent_edit(
     }
     let a = match find_agent(&ctl, key).await {
         Ok(a) => a,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let name = b.name.unwrap_or(a.name.clone());
     let reference = b.reference.unwrap_or(a.reference.clone());
@@ -470,7 +470,7 @@ async fn agent_edit(
     {
         Ok(Some(a)) => Json(a).into_response(),
         Ok(None) => err(StatusCode::NOT_FOUND, "no such agent"),
-        Err(r) => r,
+        Err(r) => *r,
     }
 }
 
@@ -500,7 +500,7 @@ async fn agent_join(
     };
     let a = match find_agent(&ctl, key).await {
         Ok(a) => a,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let (token, hash, exp) = match new_join(&a.id, (ctl.now)(), b.join_ttl) {
         Ok(x) => x,
@@ -508,7 +508,7 @@ async fn agent_join(
     };
     let id = a.id.clone();
     if let Err(r) = blocking(&ctl, move |c| db::set_join(c, &id, &hash, exp)).await {
-        return r;
+        return *r;
     }
     eprintln!("controller: new join token for agent {}", a.id);
     Json(join_answer(&ctl, &a, &token, exp)).into_response()
@@ -532,7 +532,7 @@ async fn agent_del(
     }
     let a = match find_agent(&ctl, key).await {
         Ok(a) => a,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let with = q.tunnels.as_deref() == Some("1");
     let id = a.id.clone();
@@ -553,7 +553,7 @@ async fn agent_del(
             );
             Json(json!({ "deleted": a.id, "tunnels": gone })).into_response()
         }
-        Err(r) => r,
+        Err(r) => *r,
     }
 }
 
@@ -569,7 +569,7 @@ async fn tunnels_list(
     }
     match blocking(&ctl, |c| db::tunnels(c)).await {
         Ok(t) => Json(t.iter().map(Tunnel::public).collect::<Vec<_>>()).into_response(),
-        Err(r) => r,
+        Err(r) => *r,
     }
 }
 
@@ -585,7 +585,7 @@ async fn tunnel_get(
     match blocking(&ctl, move |c| db::tunnel(c, &id)).await {
         Ok(Some(t)) => Json(t.public()).into_response(),
         Ok(None) => err(StatusCode::NOT_FOUND, "no such tunnel"),
-        Err(r) => r,
+        Err(r) => *r,
     }
 }
 
@@ -636,7 +636,7 @@ async fn save_tunnel(ctl: &Arc<Ctl>, input: TunnelInput, id: Option<String>) -> 
             };
             (code, Json(t.public())).into_response()
         }
-        Err(r) => r,
+        Err(r) => *r,
     }
 }
 
@@ -690,7 +690,7 @@ async fn tunnel_del(
             Json(json!({ "deleted": id })).into_response()
         }
         Ok(false) => err(StatusCode::NOT_FOUND, "no such tunnel"),
-        Err(r) => r,
+        Err(r) => *r,
     }
 }
 
@@ -730,7 +730,7 @@ async fn routes(
     }
     let list = match blocking(&ctl, |c| db::tunnels(c)).await {
         Ok(t) => t,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let now = (ctl.now)();
     let live = ctl.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -763,7 +763,7 @@ async fn paths(
     }
     let list = match blocking(&ctl, |c| db::tunnels(c)).await {
         Ok(t) => t,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let now = (ctl.now)();
     let live = ctl.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -842,7 +842,7 @@ async fn enroll(
                 "the join token is wrong, used or ended",
             )
         }
-        Err(r) => r,
+        Err(r) => *r,
     }
 }
 
@@ -854,7 +854,7 @@ async fn sync(
 ) -> Response {
     let id = match agent_auth(&ctl, &h, "POST", "/v1/agent/sync", &body).await {
         Ok(id) => id,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let req: SyncRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
@@ -884,7 +884,7 @@ async fn sync(
     .await;
     let (agents, tunnels) = match r {
         Ok(x) => x,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let entry_quality: Vec<(String, Option<Value>)> = tunnels
         .iter()
