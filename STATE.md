@@ -1,0 +1,9 @@
+# STATE
+
+## 4.0.0 — standalone tunnel service (replaces the old BackPack-based repo)
+- One Rust crate (lib + bin `kanki-tunnel`): `tunnel/` (engine + transports, moved from kanki-panel), `controller/` (db, service, specs, quality, http), `agent`, `fw`, `import`, `run`, `api` (shared contract), `tls` (pinned self-signed), `util`, `sys`.
+- Controller: axum over rustls, SQLite (WAL, FK, busy_timeout, `user_version` migrations), admin Bearer key with per-IP lockout, agent HMAC signatures with ±60 s window + nonce cache, one-time join tokens (only sha256 stored).
+- Agent: enroll → `/etc/kanki-tunnel/agent.json` (0600); sync every 5 s with bounded jittered backoff; specs cached for controller outages; ufw rules tracked in `/var/lib/kanki-tunnel/fw.json` (`want`/`opened`).
+- Transports kept: tcp (multi-link, absorbs tcpmux), wss, kcp, hq, h2, game, faketcp, awg, fwd. Removed: ws, quic, dual, cdn, kup, hy2 tunnels.
+- `install.sh` (controller / agent / update / rollback / uninstall) with sha256 (+ optional minisign) checks and hardened systemd units; CI in `.github/workflows/build.yml` publishes `kanki-tunnel-linux-amd64` on main.
+- Next (panel side): replace kanki-panel `src/tunnel` with an API client (TUNNEL_API_URL/KEY/PIN) and add `kanki-panel tunnel-export`; kanki-node's firewall guard must keep `want` from `/var/lib/kanki-tunnel/fw.json` open.

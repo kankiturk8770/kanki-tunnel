@@ -1,0 +1,342 @@
+//! The agent: enrolls once with a join token, then syncs with the controller every few seconds — it reports
+//! the status of its tunnels and runs what the controller answers. The last answer is kept on disk, so after a
+//! reboot or while the controller is unreachable the tunnels keep running as they were.
+use crate::api::{self, EnrollRequest, EnrollResponse, SyncRequest, SyncResponse};
+use crate::tunnel::engine::{Manager, Spec};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+pub const CONFIG: &str = "/etc/kanki-tunnel/agent.json";
+const CACHE: &str = "/var/lib/kanki-tunnel/specs.json";
+/// one request to the controller may take this long
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// the longest wait between failed syncs
+const MAX_BACKOFF_SECS: u64 = 60;
+/// the controller cannot make an agent sync faster or slower than this
+const EVERY_RANGE: (u64, u64) = (2, 60);
+/// most specs an agent takes from one answer
+const MAX_SPECS: usize = 512;
+
+/// The agent's identity (0600: it holds the secret)
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub url: String,
+    pub pin: String,
+    pub id: String,
+    pub secret: String,
+}
+
+impl Config {
+    pub fn load(path: &str) -> Result<Config, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path).map_err(|e| {
+            format!(
+                "{}: {} (enroll first: kanki-tunnel enroll --url … --pin … --join …)",
+                path, e
+            )
+        })?;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(format!("{} is readable by others: chmod 600 it", path));
+        }
+        let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path, e))?;
+        let c: Config = serde_json::from_str(&t).map_err(|e| format!("{}: {}", path, e))?;
+        c.check()?;
+        Ok(c)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        url_ok(&self.url)?;
+        crate::tls::clean_pin(&self.pin)?;
+        if !api::id_ok(&self.id) || self.secret.len() < 32 {
+            return Err("the agent's id or secret is missing: enroll again".into());
+        }
+        Ok(())
+    }
+}
+
+fn url_ok(url: &str) -> Result<(), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or("the controller URL starts with https://")?;
+    if rest.is_empty() || rest.contains('/') || rest.contains('@') {
+        return Err("the controller URL is https://host:port, nothing after it".into());
+    }
+    Ok(())
+}
+
+/// Takes the join token and writes the agent's identity to `path`
+pub async fn enroll(url: &str, pin: &str, join: &str, path: &str) -> Result<String, String> {
+    let url = url.trim_end_matches('/').to_string();
+    url_ok(&url)?;
+    let pin = crate::tls::clean_pin(pin)?;
+    let http = crate::tls::http_client(&pin, REQUEST_TIMEOUT)?;
+    let r = http
+        .post(format!("{}/v1/enroll", url))
+        .json(&EnrollRequest {
+            join: join.trim().to_string(),
+            version: api::VERSION.into(),
+        })
+        .send()
+        .await
+        .map_err(|e| format!("cannot reach the controller at {}: {}", url, e))?;
+    let status = r.status();
+    if !status.is_success() {
+        let body = r.text().await.unwrap_or_default();
+        return Err(format!(
+            "the controller refused the join token ({}): {}",
+            status,
+            body.chars().take(200).collect::<String>()
+        ));
+    }
+    let e: EnrollResponse = r
+        .json()
+        .await
+        .map_err(|e| format!("the controller's answer: {}", e))?;
+    let c = Config {
+        url,
+        pin,
+        id: e.id,
+        secret: e.secret,
+    };
+    c.check()?;
+    if let Some(d) = std::path::Path::new(path).parent() {
+        crate::util::private_dir(&d.to_string_lossy())
+            .map_err(|e| format!("{}: {}", d.display(), e))?;
+    }
+    let t = serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?;
+    crate::util::write_private(path, &t).map_err(|e| format!("{}: {}", path, e))?;
+    Ok(c.id)
+}
+
+/// One signed sync
+async fn sync_once(
+    http: &reqwest::Client,
+    c: &Config,
+    req: &SyncRequest,
+) -> Result<SyncResponse, String> {
+    let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    let ts = crate::util::now();
+    let nonce = crate::util::rand_token(24);
+    let path = "/v1/agent/sync";
+    let sig = api::mac_hex(
+        c.secret.as_bytes(),
+        &api::sig_message("POST", path, ts, &nonce, &body),
+    );
+    let r = http
+        .post(format!("{}{}", c.url, path))
+        .header("content-type", "application/json")
+        .header(api::H_AGENT, &c.id)
+        .header(api::H_TS, ts.to_string())
+        .header(api::H_NONCE, &nonce)
+        .header(api::H_SIG, sig)
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("cannot reach the controller: {}", e))?;
+    let status = r.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("the controller does not know this agent any more (deleted, or enrolled again elsewhere): the tunnels keep running as they are; enroll again with a new join token".into());
+    }
+    if !status.is_success() {
+        let body = r.text().await.unwrap_or_default();
+        return Err(format!(
+            "the controller answered {}: {}",
+            status,
+            body.chars().take(200).collect::<String>()
+        ));
+    }
+    let s: SyncResponse = r
+        .json()
+        .await
+        .map_err(|e| format!("the controller's answer: {}", e))?;
+    if s.specs.len() > MAX_SPECS {
+        return Err(format!(
+            "the controller sent {} tunnels (at most {})",
+            s.specs.len(),
+            MAX_SPECS
+        ));
+    }
+    Ok(s)
+}
+
+fn load_cache() -> Option<Vec<Spec>> {
+    let t = match std::fs::read_to_string(CACHE) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            eprintln!("agent: {}: {}", CACHE, e);
+            return None;
+        }
+    };
+    match serde_json::from_str(&t) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            eprintln!(
+                "agent: {} is damaged ({}): waiting for the controller",
+                CACHE, e
+            );
+            None
+        }
+    }
+}
+
+fn save_cache(specs: &[Spec]) {
+    if let Some(d) = std::path::Path::new(CACHE).parent() {
+        if let Err(e) = crate::util::private_dir(&d.to_string_lossy()) {
+            eprintln!("agent: {}: {}", d.display(), e);
+            return;
+        }
+    }
+    match serde_json::to_string(specs) {
+        Ok(t) => {
+            if let Err(e) = crate::util::write_private(CACHE, &t) {
+                eprintln!("agent: {}: {}", CACHE, e);
+            }
+        }
+        Err(e) => eprintln!("agent: saving the tunnels: {}", e),
+    }
+}
+
+/// Applies `specs`: the engine, then the firewall (blocking, off the async workers)
+async fn apply(mgr: &Manager, specs: Vec<Spec>) {
+    let fw_specs = specs.clone();
+    mgr.apply(specs).await;
+    if let Err(e) = tokio::task::spawn_blocking(move || crate::fw::sync(&fw_specs)).await {
+        eprintln!("agent: firewall task: {}", e);
+    }
+}
+
+/// The wait after `fails` failed syncs in a row: doubling from 2 s up to a minute, with jitter
+fn backoff(fails: u32) -> Duration {
+    let base = 2u64.saturating_pow(fails.min(6)).min(MAX_BACKOFF_SECS);
+    let jitter = rand::thread_rng().gen_range(0..=base * 250);
+    Duration::from_millis(base * 1000 + jitter)
+}
+
+/// Runs the agent until SIGTERM / SIGINT
+pub async fn run(path: &str) -> Result<(), String> {
+    let c = Config::load(path)?;
+    let http = crate::tls::http_client(&c.pin, REQUEST_TIMEOUT)?;
+    let mgr = Manager::default();
+    eprintln!(
+        "kanki-tunnel agent {} ({}) for {}",
+        api::VERSION,
+        c.id,
+        c.url
+    );
+    let mut last: Option<Vec<Spec>> = None;
+    if let Some(specs) = load_cache() {
+        eprintln!("agent: starting {} saved tunnel(s)", specs.len());
+        apply(&mgr, specs.clone()).await;
+        last = Some(specs);
+    }
+    let stop = crate::util::stop_signal();
+    tokio::pin!(stop);
+    let mut fails = 0u32;
+    let mut wait = Duration::ZERO;
+    loop {
+        tokio::select! {
+            _ = &mut stop => break,
+            _ = tokio::time::sleep(wait) => {}
+        }
+        let req = SyncRequest {
+            version: api::VERSION.into(),
+            statuses: mgr.statuses().await,
+        };
+        match sync_once(&http, &c, &req).await {
+            Ok(s) => {
+                if fails > 0 {
+                    eprintln!("agent: the controller answers again");
+                }
+                fails = 0;
+                if last.as_ref() != Some(&s.specs) {
+                    eprintln!("agent: {} tunnel(s) from the controller", s.specs.len());
+                    save_cache(&s.specs);
+                    apply(&mgr, s.specs.clone()).await;
+                    last = Some(s.specs);
+                }
+                wait = Duration::from_secs(s.every.clamp(EVERY_RANGE.0, EVERY_RANGE.1));
+            }
+            Err(e) => {
+                fails = fails.saturating_add(1);
+                wait = backoff(fails);
+                eprintln!(
+                    "agent: sync failed ({} in a row, next in {} s): {}",
+                    fails,
+                    wait.as_secs(),
+                    e
+                );
+            }
+        }
+    }
+    eprintln!("kanki-tunnel agent stopped (the kernel tunnels stay until `kanki-tunnel down`)");
+    Ok(())
+}
+
+/// Takes every tunnel of this machine down: the engine's links, AmneziaWG interfaces, kernel forwards and
+/// the firewall ports opened for them (for uninstall)
+pub async fn down() {
+    let mgr = Manager::default();
+    apply(&mgr, vec![]).await;
+    crate::sys::remove(std::path::Path::new(CACHE));
+    eprintln!("kanki-tunnel: every tunnel of this machine is down");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_backoff_is_bounded() {
+        assert!(backoff(1) >= Duration::from_secs(2) && backoff(1) <= Duration::from_millis(2500));
+        for n in [6, 7, 50, u32::MAX] {
+            let b = backoff(n);
+            assert!(
+                b >= Duration::from_secs(60) && b <= Duration::from_secs(75),
+                "{:?}",
+                b
+            );
+        }
+    }
+
+    #[test]
+    fn identities_are_checked() {
+        let ok = Config {
+            url: "https://1.2.3.4:7443".into(),
+            pin: "ab".repeat(32),
+            id: "ir1".into(),
+            secret: "s".repeat(48),
+        };
+        assert!(ok.check().is_ok());
+        for bad in [
+            Config {
+                url: "http://1.2.3.4:7443".into(),
+                ..ok.clone()
+            },
+            Config {
+                url: "https://u@h:1".into(),
+                ..ok.clone()
+            },
+            Config {
+                url: "https://h:1/x".into(),
+                ..ok.clone()
+            },
+            Config {
+                pin: "x".into(),
+                ..ok.clone()
+            },
+            Config {
+                id: "A B".into(),
+                ..ok.clone()
+            },
+            Config {
+                secret: "short".into(),
+                ..ok.clone()
+            },
+        ] {
+            assert!(bad.check().is_err(), "{:?}", bad);
+        }
+    }
+}

@@ -1,0 +1,118 @@
+name: build
+
+on:
+  push:
+    # every branch is gated; only main publishes the release the installer downloads
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: No placeholders
+        run: |
+          if grep -rnE '\b(TODO|FIXME|PLACEHOLDER)\b|todo!\(\)|unimplemented!\(\)' --include='*.rs' --include='*.sh' src install.sh; then
+            echo "::error::placeholder code"
+            exit 1
+          fi
+
+      - name: Shell
+        run: shellcheck install.sh
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Lint
+        run: cargo clippy --all-targets -- -D warnings
+
+      # the tests run real entries and exits on this machine (TCP and UDP over every transport)
+      - name: Tests
+        run: cargo test
+
+      # the runner is not root: the raw-socket tests are built as this user and run under sudo
+      - name: Tests that need root (raw sockets)
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+        run: cargo test the_raw_socket_sees_only_its_port -- --ignored
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        if: github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          cp target/release/kanki-tunnel kanki-tunnel-linux-amd64
+          sha256sum kanki-tunnel-linux-amd64 > kanki-tunnel-linux-amd64.sha256
+
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: release
+          path: |
+            kanki-tunnel-linux-amd64
+            kanki-tunnel-linux-amd64.sha256
+          retention-days: 3
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+
+      - name: Check the files
+        run: sha256sum -c kanki-tunnel-linux-amd64.sha256
+
+      # with the secret MINISIGN_SECRET_KEY (minisign -G -W) the program is signed; installers that set
+      # KT_PUBKEY refuse it unsigned
+      - name: Sign
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MINISIGN_SECRET_KEY:-}" ]; then
+            echo "::warning::MINISIGN_SECRET_KEY is not set: the release is checksummed but not signed"
+            exit 0
+          fi
+          sudo apt-get update -qq >/dev/null
+          sudo apt-get install -y -qq minisign >/dev/null
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          if printf '%s\n' "$MINISIGN_SECRET_KEY" | head -n1 | grep -q '^untrusted comment:'; then
+            printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          else
+            printf 'untrusted comment: minisign secret key\n%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          fi
+          minisign -S -s "$key" -m kanki-tunnel-linux-amd64 -x kanki-tunnel-linux-amd64.minisig
+
+      - name: Publish (tag "latest")
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Kanki Tunnel (latest)
+          make_latest: true
+          files: |
+            kanki-tunnel-linux-amd64
+            kanki-tunnel-linux-amd64.sha256
+            kanki-tunnel-linux-amd64.minisig
+          fail_on_unmatched_files: false

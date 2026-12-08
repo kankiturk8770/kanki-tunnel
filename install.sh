@@ -1,178 +1,322 @@
 #!/usr/bin/env bash
 #
-# Kanki Tunnel installer. Run as root on BOTH servers (Iran and abroad):
+# Kanki tunnel installer (run as root).
 #
-#   Public repo:
-#     bash <(curl -fsSL https://raw.githubusercontent.com/kankiturk8770/kanki-tunnel/main/install.sh)
-#   Private repo:
-#     export GH_TOKEN=ghp_xxx
-#     bash <(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://raw.githubusercontent.com/kankiturk8770/kanki-tunnel/main/install.sh)
+#   install.sh controller --public-url https://HOST:7443 [--listen 0.0.0.0:7443]
+#       the controller: the panel and the agents talk to it (one per installation)
+#   install.sh agent --url https://HOST:7443 --pin SHA256 --join kt1.ID.TOKEN
+#       an agent: runs this server's tunnels (Iran entry, foreign exit, or the panel host)
+#   install.sh update      replace the program (the previous one is kept) and restart what runs
+#   install.sh rollback    go back to the previous program
+#   install.sh uninstall   take the tunnels down and remove the services (the data stays)
 #
-# Tunnel engine: BackPack by Amin Mohammadi (AminMGMT) - https://github.com/AminMGMT/BackPack
+# The program comes from the GitHub release (KT_REPO, tag KT_TAG) and is checked against its
+# sha256 file; with KT_PUBKEY set (a minisign public key) its signature is required as well.
+# KT_BIN=/path/to/kanki-tunnel installs a program built or copied by hand instead.
+# GH_TOKEN is needed only while the repository is private.
 set -euo pipefail
 
-# ======== EDIT THIS ONE LINE after you create your GitHub repo ========
-KANKI_REPO="${KANKI_REPO:-kankiturk8770/kanki-tunnel}"
-# ======================================================================
-KANKI_BRANCH="${KANKI_BRANCH:-main}"
+KT_REPO="${KT_REPO:-kankiturk8770/kanki-tunnel}"
+KT_TAG="${KT_TAG:-latest}"
+KT_BIN="${KT_BIN:-}"
+KT_PUBKEY="${KT_PUBKEY:-}"
 GH_TOKEN="${GH_TOKEN:-}"
-BP_REPO="AminMGMT/BackPack"
-BP_BIN="/usr/local/bin/backpack"
-APP_DIR="/opt/kanki"
-ETC="/etc/kanki"
 
-Y=$'\033[1;33m'; G=$'\033[1;32m'; R=$'\033[1;31m'; D=$'\033[2m'; N=$'\033[0m'
-info(){ echo -e "${Y}[*]${N} $*"; }
-ok(){   echo -e "${G}[✓]${N} $*"; }
-die(){  echo -e "${R}[x]${N} $*" >&2; exit 1; }
+BIN=/usr/local/bin/kanki-tunnel
+PREV="${BIN}.prev"
+ETC=/etc/kanki-tunnel
+LIB=/var/lib/kanki-tunnel
+CTL_DIR="${LIB}/controller"
+CTL_ENV="${ETC}/controller.env"
+SVC_USER=kanki-tunnel
+UNIT_DIR=/etc/systemd/system
+CTL_UNIT=kanki-tunnel-controller.service
+AGENT_UNIT=kanki-tunnel-agent.service
+CONNECT_TIMEOUT=20
+DOWNLOAD_TIMEOUT=300
 
-[[ $EUID -eq 0 ]] || die "Run as root (sudo -i first)."
-command -v systemctl >/dev/null || die "systemd is required."
-command -v apt-get >/dev/null || die "This installer supports Debian/Ubuntu."
-
-echo -e "\n${Y}  ██  KANKI TUNNEL${N}"
-echo -e "${N}${D}  engine: BackPack by AminMGMT${N}\n"
-
-# ---------- 1. dependencies ----------
-info "Installing dependencies..."
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq >/dev/null
-apt-get install -y -qq python3 openssl curl tar ca-certificates iproute2 >/dev/null
-ok "Dependencies ready"
-
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-AUTH=(); [[ -n "$GH_TOKEN" ]] && AUTH=(-H "Authorization: Bearer $GH_TOKEN")
-
-# ---------- 2. Kanki files ----------
-SRC=""
-SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
-if [[ -n "$SELF_DIR" && -f "$SELF_DIR/panel/server.py" ]]; then
-  SRC="$SELF_DIR"
-else
-  [[ "$KANKI_REPO" == YOUR_USER/* ]] && die "Edit KANKI_REPO at the top of install.sh to your GitHub repo first."
-  info "Downloading Kanki from github.com/${KANKI_REPO}..."
-  curl -fsSL --connect-timeout 20 "${AUTH[@]}" \
-    "https://api.github.com/repos/${KANKI_REPO}/tarball/${KANKI_BRANCH}" -o "$TMP/kanki.tgz" \
-    || die "Download failed. Private repo? export GH_TOKEN=... first. Also check KANKI_REPO."
-  mkdir -p "$TMP/src"
-  tar -xzf "$TMP/kanki.tgz" -C "$TMP/src" --strip-components=1
-  SRC="$TMP/src"
-fi
-[[ -f "$SRC/panel/server.py" && -f "$SRC/panel/index.html" && -f "$SRC/kanki" ]] || die "Kanki files are incomplete."
-mkdir -p "$APP_DIR/panel" "$ETC/tls"
-chmod 700 "$ETC"
-install -m 0644 "$SRC/panel/server.py"  "$APP_DIR/panel/server.py"
-install -m 0644 "$SRC/panel/index.html" "$APP_DIR/panel/index.html"
-install -m 0755 "$SRC/kanki"            /usr/local/bin/kanki
-printf 'KANKI_REPO=%q\nKANKI_BRANCH=%q\n' "$KANKI_REPO" "$KANKI_BRANCH" > "$ETC/install.env"
-ok "Kanki files installed"
-
-# ---------- 3. BackPack engine ----------
-case "$(uname -m)" in
-  x86_64|amd64)  ARCH=amd64 ;;
-  aarch64|arm64) ARCH=arm64 ;;
-  i386|i686)     ARCH=386 ;;
-  s390x)         ARCH=s390x ;;
-  *) die "Unsupported CPU: $(uname -m)" ;;
-esac
-ASSET="backpack_linux_${ARCH}.tar.gz"
-
-install_engine(){
-  local dir="$TMP/bp"; mkdir -p "$dir"
-  if [[ -f "/root/$ASSET" && -f "/root/SHA256SUMS" ]]; then
-    info "Using offline engine files from /root"
-    cp "/root/$ASSET" "/root/SHA256SUMS" "$dir/"
-  else
-    info "Downloading BackPack engine ($ARCH)..."
-    curl -fsSL --connect-timeout 20 "https://github.com/${BP_REPO}/releases/latest/download/${ASSET}" -o "$dir/$ASSET" &&
-    curl -fsSL --connect-timeout 20 "https://github.com/${BP_REPO}/releases/latest/download/SHA256SUMS" -o "$dir/SHA256SUMS" ||
-      die "Could not reach GitHub. Offline: download ${ASSET} and SHA256SUMS from
-     https://github.com/${BP_REPO}/releases/latest on another machine, copy both to /root, re-run."
-  fi
-  local want got
-  want="$(grep -E "[[:space:]]\*?${ASSET}\$" "$dir/SHA256SUMS" | awk '{print $1}' | head -1)"
-  got="$(sha256sum "$dir/$ASSET" | awk '{print $1}')"
-  [[ -n "$want" && "$want" == "$got" ]] || die "Engine checksum mismatch - refusing to install."
-  tar -xzf "$dir/$ASSET" -C "$dir" backpack
-  install -m 0755 "$dir/backpack" "$BP_BIN"
-  ok "BackPack engine installed (checksum verified)"
+info() { printf '[*] %s\n' "$*"; }
+ok() { printf '[ok] %s\n' "$*"; }
+die() {
+  printf '[x] %s\n' "$*" >&2
+  exit 1
 }
-if [[ -x "$BP_BIN" && "${KANKI_UPDATE_ENGINE:-0}" != "1" ]]; then
-  ok "BackPack engine already installed"
-else
-  install_engine
-fi
-mkdir -p /etc/backpack
 
-# ---------- 4. panel config (first install only) ----------
-PUBLIC_IP="$(curl -4 -fsS --max-time 6 https://api.ipify.org 2>/dev/null || true)"
-[[ -z "$PUBLIC_IP" ]] && PUBLIC_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')"
-NEW_PASS=""
-if [[ ! -f "$ETC/panel.json" ]]; then
-  while :; do
-    PORT=$(( (RANDOM % 40000) + 20000 ))
-    ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN || break
-  done
-  BASE="$(tr -dc 'a-z0-9' </dev/urandom | head -c 10 || true)"
-  NEW_PASS="$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 12 || true)"
-  if [[ ! -f "$ETC/tls/cert.pem" ]]; then
-    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=kanki" \
-      -addext "subjectAltName=IP:${PUBLIC_IP:-127.0.0.1}" \
-      -keyout "$ETC/tls/key.pem" -out "$ETC/tls/cert.pem" >/dev/null 2>&1
-    chmod 600 "$ETC/tls/key.pem"
+TMP="$(mktemp -d)"
+cleanup() { rm -rf "$TMP"; }
+trap cleanup EXIT
+
+need_root() {
+  [[ $EUID -eq 0 ]] || die "run as root"
+  command -v systemctl >/dev/null || die "systemd is required"
+}
+
+arch() {
+  case "$(uname -m)" in
+    x86_64 | amd64) echo amd64 ;;
+    aarch64 | arm64) echo arm64 ;;
+    *) die "unsupported CPU: $(uname -m)" ;;
+  esac
+}
+
+# download <asset> <dest>: a public release URL, or the API (private repositories, GH_TOKEN)
+download() {
+  local asset="$1" dest="$2"
+  if [[ -z "$GH_TOKEN" ]]; then
+    curl -fsSL --proto '=https' --connect-timeout "$CONNECT_TIMEOUT" --max-time "$DOWNLOAD_TIMEOUT" \
+      -o "$dest" "https://github.com/${KT_REPO}/releases/download/${KT_TAG}/${asset}"
+    return
   fi
-  PORT="$PORT" BASE="$BASE" python3 - <<'PY'
-import json, os
-c = {"port": int(os.environ["PORT"]), "base_path": os.environ["BASE"], "password": "",
-     "cert": "/etc/kanki/tls/cert.pem", "key": "/etc/kanki/tls/key.pem"}
-fd = os.open("/etc/kanki/panel.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-with os.fdopen(fd, "w") as f:
-    json.dump(c, f, indent=2)
-PY
-  echo "$NEW_PASS" | python3 "$APP_DIR/panel/server.py" --set-password >/dev/null
-  ok "Panel configured"
-fi
+  local meta="$TMP/release.json" id
+  curl -fsSL --proto '=https' --connect-timeout "$CONNECT_TIMEOUT" --max-time "$DOWNLOAD_TIMEOUT" \
+    -H "Authorization: Bearer ${GH_TOKEN}" -H 'Accept: application/vnd.github+json' \
+    -o "$meta" "https://api.github.com/repos/${KT_REPO}/releases/tags/${KT_TAG}"
+  id="$(python3 -I -c 'import json,sys
+r=json.load(open(sys.argv[1]))
+print(next((str(a["id"]) for a in r.get("assets",[]) if a.get("name")==sys.argv[2]),""))' "$meta" "$asset")"
+  [[ -n "$id" ]] || die "release ${KT_TAG} has no ${asset}"
+  curl -fsSL --proto '=https' --connect-timeout "$CONNECT_TIMEOUT" --max-time "$DOWNLOAD_TIMEOUT" \
+    -H "Authorization: Bearer ${GH_TOKEN}" -H 'Accept: application/octet-stream' \
+    -o "$dest" "https://api.github.com/repos/${KT_REPO}/releases/assets/${id}"
+}
 
-# ---------- 5. service ----------
-cat > /etc/systemd/system/kanki-panel.service <<UNIT
+# fetch_program <dest>: a checked program at <dest>
+fetch_program() {
+  local dest="$1"
+  if [[ -n "$KT_BIN" ]]; then
+    [[ -f "$KT_BIN" ]] || die "KT_BIN=${KT_BIN} is not a file"
+    install -m 0755 "$KT_BIN" "$dest"
+  else
+    local name
+    name="kanki-tunnel-linux-$(arch)"
+    info "downloading ${name} (${KT_REPO} ${KT_TAG})"
+    download "$name" "$TMP/$name" || die "download failed (a private repository needs GH_TOKEN)"
+    download "${name}.sha256" "$TMP/${name}.sha256" || die "the checksum file could not be downloaded"
+    (cd "$TMP" && sha256sum -c --status "${name}.sha256") || die "checksum mismatch: the download is refused"
+    if [[ -n "$KT_PUBKEY" ]]; then
+      command -v minisign >/dev/null || die "KT_PUBKEY is set but minisign is not installed"
+      download "${name}.minisig" "$TMP/${name}.minisig" || die "the signature could not be downloaded"
+      minisign -Vq -P "$KT_PUBKEY" -m "$TMP/$name" -x "$TMP/${name}.minisig" || die "bad signature: the download is refused"
+    fi
+    install -m 0755 "$TMP/$name" "$dest"
+  fi
+  "$dest" version >/dev/null || die "the new program does not run on this machine"
+}
+
+# put the program in place; the one before it stays as .prev (rollback)
+place_program() {
+  local new="${BIN}.new"
+  fetch_program "$new"
+  if [[ -f "$BIN" ]]; then
+    cp -p "$BIN" "$PREV"
+  fi
+  mv -f "$new" "$BIN"
+  ok "$("$BIN" version)"
+}
+
+restart_running() {
+  local u
+  for u in "$CTL_UNIT" "$AGENT_UNIT"; do
+    if systemctl is-enabled --quiet "$u"; then
+      systemctl restart "$u"
+      ok "restarted ${u}"
+    fi
+  done
+}
+
+# Restart with escalating backoff and a start limit (never down for long, never a crash loop)
+RESTART_POLICY='Restart=on-failure
+RestartSec=2
+RestartSteps=10
+RestartMaxDelaySec=60
+LimitNOFILE=1048576'
+
+write_controller_unit() {
+  cat >"$TMP/$CTL_UNIT" <<EOF
 [Unit]
-Description=Kanki Tunnel panel
+Description=Kanki tunnel controller
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=30
 
 [Service]
-Type=simple
-ExecStart=/usr/bin/python3 ${APP_DIR}/panel/server.py
-Restart=always
-RestartSec=3
+User=${SVC_USER}
+Group=${SVC_USER}
+ExecStart=${BIN} controller
+${RESTART_POLICY}
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ReadWritePaths=${CTL_DIR}
 
 [Install]
 WantedBy=multi-user.target
-UNIT
-systemctl daemon-reload
-systemctl enable kanki-panel >/dev/null 2>&1
-systemctl restart kanki-panel
-sleep 1
-systemctl is-active --quiet kanki-panel || die "Panel failed to start: journalctl -u kanki-panel -n 30"
+EOF
+  install -m 0644 "$TMP/$CTL_UNIT" "$UNIT_DIR/$CTL_UNIT"
+}
 
-PORT="$(python3 -c 'import json;print(json.load(open("/etc/kanki/panel.json"))["port"])')"
-BASE="$(python3 -c 'import json;print(json.load(open("/etc/kanki/panel.json"))["base_path"])')"
-if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
-  ufw allow "${PORT}/tcp" >/dev/null && ok "Firewall: opened ${PORT}/tcp"
-fi
+# The agent is the data plane: it binds tunnel ports, opens raw sockets (faketcp), sets up AmneziaWG
+# and GRE/IPIP interfaces, installs the AmneziaWG tools when missing and manages its own ufw rules,
+# so it runs as root; it still gets no access to /home and a private /tmp.
+write_agent_unit() {
+  cat >"$TMP/$AGENT_UNIT" <<EOF
+[Unit]
+Description=Kanki tunnel agent
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=30
 
-# ---------- 6. done ----------
-echo
-echo -e "${G}══════════════════════════════════════════════${N}"
-echo -e "  ${Y}Kanki Tunnel is running${N}"
-echo -e "  Panel:    ${Y}https://${PUBLIC_IP:-SERVER_IP}:${PORT}/${BASE}/${N}"
-if [[ -n "$NEW_PASS" ]]; then
-  echo -e "  Password: ${Y}${NEW_PASS}${N}   ${D}(shown once - save it)${N}"
-else
-  echo -e "  Password: unchanged   ${D}(change with: kanki password)${N}"
-fi
-echo -e "${G}══════════════════════════════════════════════${N}"
-echo -e "  ${D}The browser warns about the certificate at first (self-signed)."
-echo -e "  That's expected. For a real certificate: kanki ssl your.domain${N}"
-echo -e "  Manage from the terminal any time:  ${Y}kanki${N}"
-echo
+[Service]
+ExecStart=${BIN} agent
+${RESTART_POLICY}
+UMask=0077
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  install -m 0644 "$TMP/$AGENT_UNIT" "$UNIT_DIR/$AGENT_UNIT"
+}
+
+flag() {
+  local name="$1"
+  shift
+  while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "$name" ]]; then
+      [[ $# -ge 2 && "$2" != --* ]] || die "${name} needs a value"
+      printf '%s' "$2"
+      return
+    fi
+    shift
+  done
+}
+
+cmd_controller() {
+  local public listen key
+  public="$(flag --public-url "$@")"
+  listen="$(flag --listen "$@")"
+  listen="${listen:-0.0.0.0:7443}"
+  [[ "$public" =~ ^https://[A-Za-z0-9.:\[\]-]+:[0-9]{1,5}$ ]] || die "--public-url https://HOST:PORT is required"
+  [[ "$listen" =~ ^[0-9A-Fa-f.:\[\]]+:[0-9]{1,5}$ ]] || die "--listen must be ip:port"
+  need_root
+  place_program
+  if ! id -u "$SVC_USER" >/dev/null 2>&1; then
+    useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$SVC_USER"
+  fi
+  install -d -m 0755 -o root -g root "$ETC"
+  install -d -m 0755 -o root -g root "$LIB"
+  install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$CTL_DIR"
+  if [[ -f "$CTL_ENV" ]]; then
+    info "${CTL_ENV} exists: the API key is kept"
+    key="$(sed -n 's/^KT_API_KEY=//p' "$CTL_ENV")"
+  else
+    key="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  fi
+  [[ ${#key} -ge 32 ]] || die "${CTL_ENV} holds no usable KT_API_KEY"
+  local env_tmp
+  env_tmp="$(mktemp "${ETC}/.controller.env.XXXXXX")"
+  printf 'KT_LISTEN=%s\nKT_PUBLIC_URL=%s\nKT_API_KEY=%s\n' "$listen" "$public" "$key" >"$env_tmp"
+  chown "$SVC_USER:$SVC_USER" "$env_tmp"
+  chmod 0600 "$env_tmp"
+  sync -f "$env_tmp"
+  mv -f "$env_tmp" "$CTL_ENV"
+  write_controller_unit
+  systemctl daemon-reload
+  systemctl enable "$CTL_UNIT" >/dev/null
+  systemctl restart "$CTL_UNIT"
+  systemctl is-active --quiet "$CTL_UNIT" || die "the controller did not start: journalctl -u ${CTL_UNIT}"
+  local pin
+  pin="$(runuser -u "$SVC_USER" -- "$BIN" pin)"
+  ok "controller running on ${listen}"
+  echo
+  echo "  URL:      ${public}"
+  echo "  pin:      ${pin}"
+  echo "  API key:  in ${CTL_ENV} (KT_API_KEY); give the panel TUNNEL_API_URL, TUNNEL_API_KEY and TUNNEL_API_PIN"
+  echo "  firewall: open the controller's port (${listen##*:}/tcp) for the panel and the agents"
+}
+
+cmd_agent() {
+  local url pin join
+  url="$(flag --url "$@")"
+  pin="$(flag --pin "$@")"
+  join="$(flag --join "$@")"
+  [[ "$url" =~ ^https://[A-Za-z0-9.:\[\]-]+:[0-9]{1,5}$ ]] || die "--url https://HOST:PORT is required"
+  [[ "$pin" =~ ^[0-9A-Fa-f:]{64,95}$ ]] || die "--pin (the controller's sha256 pin) is required"
+  [[ "$join" =~ ^kt1\.[0-9a-f]+\.[A-Za-z0-9_-]+$ ]] || die "--join (a join token from the panel) is required"
+  need_root
+  place_program
+  install -d -m 0755 -o root -g root "$ETC"
+  install -d -m 0755 -o root -g root "$LIB"
+  "$BIN" enroll --url "$url" --pin "$pin" --join "$join"
+  write_agent_unit
+  systemctl daemon-reload
+  systemctl enable "$AGENT_UNIT" >/dev/null
+  systemctl restart "$AGENT_UNIT"
+  systemctl is-active --quiet "$AGENT_UNIT" || die "the agent did not start: journalctl -u ${AGENT_UNIT}"
+  ok "agent running"
+}
+
+cmd_update() {
+  need_root
+  [[ -f "$BIN" ]] || die "nothing is installed yet"
+  place_program
+  restart_running
+}
+
+cmd_rollback() {
+  need_root
+  [[ -f "$PREV" ]] || die "there is no previous program to go back to"
+  cp -p "$BIN" "${BIN}.rolled-back"
+  mv -f "$PREV" "$BIN"
+  ok "back to $("$BIN" version)"
+  restart_running
+}
+
+cmd_uninstall() {
+  need_root
+  local u
+  if systemctl is-enabled --quiet "$AGENT_UNIT"; then
+    systemctl disable --now "$AGENT_UNIT"
+    "$BIN" down
+  fi
+  if systemctl is-enabled --quiet "$CTL_UNIT"; then
+    systemctl disable --now "$CTL_UNIT"
+  fi
+  for u in "$CTL_UNIT" "$AGENT_UNIT"; do
+    rm -f "${UNIT_DIR:?}/${u}"
+  done
+  systemctl daemon-reload
+  rm -f "$BIN" "$PREV" "${BIN}.rolled-back"
+  ok "removed; settings and data stay in ${ETC} and ${LIB}"
+}
+
+main() {
+  local cmd="${1:-}"
+  [[ $# -gt 0 ]] && shift
+  case "$cmd" in
+    controller) cmd_controller "$@" ;;
+    agent) cmd_agent "$@" ;;
+    update) cmd_update ;;
+    rollback) cmd_rollback ;;
+    uninstall) cmd_uninstall ;;
+    *) sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  esac
+}
+
+main "$@"
