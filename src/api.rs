@@ -410,7 +410,23 @@ impl Tunnel {
         v
     }
 
-    /// The tunnel as the API shows it: the token and the private keys are left out
+    /// The ports this tunnel brings from its entry to its exit: (TCP, UDP), each (entry port, exit port).
+    /// An AmneziaWG link carries the ports it forwards into itself (not those sent on to another target); a
+    /// layer-3 link without forwarded ports carries none of its own.
+    pub fn carries(&self) -> (PortMap, PortMap) {
+        match self.kind.as_str() {
+            "awg" => match &self.awg {
+                Some(a) if a.fwd_target.trim().is_empty() => {
+                    (parse_ports(&a.fwd_tcp), parse_ports(&a.fwd_udp))
+                }
+                _ => (vec![], vec![]),
+            },
+            _ => (parse_ports(&self.tcp), parse_ports(&self.udp)),
+        }
+    }
+
+    /// The tunnel as the API shows it: the token and the private keys are left out; `needs` (agent, port,
+    /// udp) and `carries` ({tcp, udp}: [entry port, exit port]) are worked out here so readers never parse ports
     pub fn public(&self) -> serde_json::Value {
         let mut t = self.clone();
         t.token = String::new();
@@ -419,9 +435,16 @@ impl Tunnel {
             a.exit_priv = String::new();
             a.psk = String::new();
         }
-        serde_json::to_value(&t).unwrap_or(serde_json::Value::Null)
+        let mut v = serde_json::to_value(&t).unwrap_or(serde_json::Value::Null);
+        let (tcp, udp) = self.carries();
+        v["needs"] = serde_json::json!(self.needs());
+        v["carries"] = serde_json::json!({ "tcp": tcp, "udp": udp });
+        v
     }
 }
+
+/// (entry port, exit port) pairs
+pub type PortMap = Vec<(u16, u16)>;
 
 /// The protocols a link's own port uses (true = UDP): kcp, hq and game run over UDP; faketcp's
 /// packets are TCP on the wire
@@ -583,5 +606,27 @@ mod tests {
             assert!(!v.contains(s), "{} leaked: {}", s, v);
         }
         assert!(v.contains("pub-a"));
+    }
+
+    /// readers get the ports a tunnel holds and carries without parsing port lists themselves
+    #[test]
+    fn the_public_view_says_what_a_tunnel_carries() {
+        let mut t = link();
+        t.tcp = vec!["8443:443".into()];
+        let v = t.public();
+        assert_eq!(v["carries"]["tcp"], serde_json::json!([[8443, 443]]));
+        assert_eq!(v["carries"]["udp"], serde_json::json!([[51820, 51820]]));
+        // reverse over hq: the entry listens on UDP 20000 and opens the forwarded ports
+        let needs = v["needs"].as_array().cloned().unwrap_or_default();
+        assert!(needs.contains(&serde_json::json!(["ir1", 20000, true])));
+        assert!(needs.contains(&serde_json::json!(["ir1", 8443, false])));
+        // an AmneziaWG link that sends its ports on to another target carries none to its exit
+        t.kind = "awg".into();
+        t.awg = Some(AwgCfg {
+            fwd_tcp: vec!["443".into()],
+            fwd_target: "10.0.0.9".into(),
+            ..Default::default()
+        });
+        assert_eq!(t.carries(), (vec![], vec![]));
     }
 }
