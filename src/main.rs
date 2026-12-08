@@ -1,11 +1,10 @@
 //! kanki-tunnel: the controller, the agent and the standalone engine in one program.
-use kanki_tunnel::{agent, api, controller, import, run, util};
+use kanki_tunnel::{agent, api, controller, run, util};
 
 const USAGE: &str = "kanki-tunnel — Kanki's tunnel service
 
   kanki-tunnel controller                 run the controller (settings: /etc/kanki-tunnel/controller.env)
   kanki-tunnel pin                        print the controller's certificate pin
-  kanki-tunnel import <export.json>       take a Kanki panel's tunnels (kanki-panel tunnel-export) into the controller
   kanki-tunnel enroll --url <https://host:port> --pin <sha256> --join <token>
                                           enroll this machine as an agent (/etc/kanki-tunnel/agent.json)
   kanki-tunnel agent                      run the agent
@@ -34,28 +33,6 @@ async fn main_inner(args: Vec<String>) -> Result<(), String> {
         "controller" => controller::run(controller_config()?).await,
         "pin" => {
             println!("{}", controller::pin(&controller_config()?)?);
-            Ok(())
-        }
-        "import" => {
-            let file = args.get(2).ok_or(USAGE)?;
-            let cfg = controller_config()?;
-            let pin = controller::pin(&cfg)?;
-            let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {}", file, e))?;
-            let ex: import::Export =
-                serde_json::from_str(&text).map_err(|e| format!("{}: {}", file, e))?;
-            let db = controller::db::Db::open(&cfg.db).map_err(|e| format!("{}: {}", cfg.db, e))?;
-            let (report, joins) = db
-                .with(|c| import::import(c, &ex, &cfg.public_url, &pin, util::now()))
-                .map_err(|e| e.to_string())?;
-            for l in report {
-                println!("{}", l);
-            }
-            if !joins.is_empty() {
-                println!("\nRun on each server (the join tokens work once, for 7 days):");
-                for j in joins {
-                    println!("  {}", j);
-                }
-            }
             Ok(())
         }
         "enroll" => {

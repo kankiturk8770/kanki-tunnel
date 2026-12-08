@@ -160,6 +160,9 @@ pub struct Tunnel {
     pub path: String,
     /// the address the dialer uses for the listening side (empty = the listening agent's address)
     pub dial: String,
+    /// entry: the IP the forwarded ports listen on (empty = every address; 127.0.0.1 = this machine only)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bind: String,
     pub frag: bool,
     pub fec: String,
     pub dup: bool,
@@ -190,6 +193,7 @@ pub struct TunnelInput {
     pub host: String,
     pub path: String,
     pub dial: String,
+    pub bind: String,
     pub frag: bool,
     pub fec: String,
     pub dup: bool,
@@ -259,6 +263,11 @@ impl Tunnel {
         }
         if !self.dial.is_empty() && !host_ok(&self.dial) {
             return Err("dial must be a host name or an IP address".into());
+        }
+        if !self.bind.is_empty() && self.bind.parse::<std::net::IpAddr>().is_err() {
+            return Err(
+                "bind must be empty or an IP address (127.0.0.1 = this machine only)".into(),
+            );
         }
         match self.kind.as_str() {
             "link" => self.check_link(),

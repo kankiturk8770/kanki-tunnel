@@ -193,6 +193,7 @@ pub fn build(
         host: input.host.trim().to_string(),
         path: input.path.trim().to_string(),
         dial: input.dial.trim().to_string(),
+        bind: input.bind.trim().to_string(),
         frag: input.frag,
         fec: input.fec.trim().to_string(),
         dup: input.dup,

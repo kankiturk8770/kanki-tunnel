@@ -60,6 +60,11 @@ fn link_spec(t: &Tunnel, agents: &HashMap<String, Agent>, me: &str) -> Spec {
         target: t.target.clone(),
         fec: t.fec.clone(),
         dup: t.dup,
+        bind: if role == "entry" {
+            t.bind.clone()
+        } else {
+            String::new()
+        },
         ..Default::default()
     }
 }
@@ -254,6 +259,21 @@ mod tests {
         let mut off = link("direct");
         off.enabled = false;
         assert!(specs_for(&[off], &a, "ir1").is_empty());
+    }
+
+    /// a tunnel bound to 127.0.0.1 opens its forwarded ports on the entry machine only; the exit never binds
+    #[test]
+    fn the_bind_address_is_the_entrys_only() {
+        let a = agents();
+        let mut t = link("reverse");
+        t.bind = "127.0.0.1".into();
+        let e = specs_for(std::slice::from_ref(&t), &a, "ir1");
+        let x = specs_for(std::slice::from_ref(&t), &a, "de1");
+        assert_eq!((e[0].bind.as_str(), x[0].bind.as_str()), ("127.0.0.1", ""));
+        t.bind = "not an ip".into();
+        assert!(t.check().is_err());
+        t.bind = String::new();
+        assert!(t.check().is_ok());
     }
 
     #[test]

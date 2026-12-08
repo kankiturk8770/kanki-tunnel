@@ -35,15 +35,6 @@ Admin (`Authorization: Bearer KT_API_KEY`; 10 failures from one IP lock it out f
 
 Agents: `POST /v1/enroll` (join token, once) and `POST /v1/agent/sync`, signed with HMAC-SHA256 (`x-kanki-agent`, `x-kanki-ts`, `x-kanki-nonce`, `x-kanki-sig`; ±60 s, nonces are not accepted twice).
 
-## Moving from the panel's built-in tunnels
-
-```bash
-kanki-panel tunnel-export > export.json
-runuser -u kanki-tunnel -- kanki-tunnel import export.json
-```
-
-The import prints one join command per server. Transports that no longer exist are mapped (`tcpmux`→`tcp`, `ws`/`cdn`→`wss`, `quic`/`dual`→`hq`, `kup`→`faketcp`, `hy2`→AmneziaWG); tunnels whose ports clash are imported switched off.
-
 ## Firewall contract
 
 `/var/lib/kanki-tunnel/fw.json` holds `want` (the ports this machine's tunnels need) and `opened` (the ufw rules the agent added). The agent never touches SSH ports and never closes a rule the Kanki node needs (`/var/lib/kanki/fw.json`); the node's firewall guard keeps every port in `want` open.
