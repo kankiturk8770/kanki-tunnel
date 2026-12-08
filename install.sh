@@ -258,7 +258,7 @@ cmd_agent() {
   join="$(flag --join "$@")"
   [[ "$url" =~ ^https://[A-Za-z0-9.:\[\]-]+:[0-9]{1,5}$ ]] || die "--url https://HOST:PORT is required"
   [[ "$pin" =~ ^[0-9A-Fa-f:]{64,95}$ ]] || die "--pin (the controller's sha256 pin) is required"
-  [[ "$join" =~ ^kt1\.[0-9a-f]+\.[A-Za-z0-9_-]+$ ]] || die "--join (a join token from the panel) is required"
+  [[ "$join" =~ ^kt1\.[a-z0-9][a-z0-9-]{0,31}\.[A-Za-z0-9_-]{32}$ ]] || die "--join (a join token from the panel) is required"
   need_root
   place_program
   install -d -m 0755 -o root -g root "$ETC"
