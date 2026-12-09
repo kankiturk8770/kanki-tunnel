@@ -1,5 +1,7 @@
 # STATE
 
+## 4.0.1 — the agent no longer makes /etc/kanki-tunnel and /var/lib/kanki-tunnel 0700 (util::shared_dir); `install.sh update|rollback` resets them to 0755 so a controller on the same server can read its settings again.
+
 ## 4.0.0 — standalone tunnel service (replaces the old BackPack-based repo)
 - One Rust crate (lib + bin `kanki-tunnel`): `tunnel/` (engine + transports, moved from kanki-panel), `controller/` (db, service, specs, quality, http), `agent`, `fw`, `run`, `api` (shared contract), `tls` (pinned self-signed), `util`, `sys`.
 - Controller: axum over rustls, SQLite (WAL, FK, busy_timeout, `user_version` migrations), admin Bearer key with per-IP lockout, agent HMAC signatures with ±60 s window + nonce cache, one-time join tokens (only sha256 stored).

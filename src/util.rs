@@ -76,6 +76,18 @@ pub fn private_dir(path: &str) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
+/// A directory shared by the agent (root) and the controller (the `kanki-tunnel` user): /etc/kanki-tunnel and
+/// /var/lib/kanki-tunnel. Made when missing (0755 less the umask; install.sh sets 0755); an existing one keeps
+/// its mode, so the agent never locks the controller out of its settings and database on a server that runs
+/// both. The secrets inside are 0600 files.
+pub fn shared_dir(path: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(path)
+}
+
 /// Runs `prog args` (no shell) for at most `limit`: (exit status 0, stdout + stderr). At most 4 MiB of
 /// each stream is kept; a program that does not finish in time is killed.
 pub fn run_cmd(
@@ -264,6 +276,22 @@ mod tests {
         }
         assert_eq!(Env::load(&f).expect("load").get_or("KT_DB", ""), "/x");
         assert!(Env::load(&dir.join("none").to_string_lossy()).is_ok());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    // regression: the agent made /etc/kanki-tunnel 0700 root on every enroll/sync, and the controller (another
+    // user on the same server) could no longer read controller.env
+    #[test]
+    fn shared_dirs_are_never_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kt-shared-{}", std::process::id()));
+        let d = dir.to_string_lossy().to_string();
+        shared_dir(&d).expect("make");
+        let mode = |p: &str| std::fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+        assert!(std::path::Path::new(&d).is_dir());
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o750)).expect("chmod");
+        shared_dir(&d).expect("again");
+        assert_eq!(mode(&d), 0o750, "an existing shared dir keeps its mode");
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

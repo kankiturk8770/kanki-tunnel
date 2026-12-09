@@ -315,10 +315,23 @@ cmd_agent() {
   ok "agent running"
 }
 
+# /etc/kanki-tunnel and /var/lib/kanki-tunnel are shared by the agent (root) and the controller (its own user):
+# 0755, the secrets inside stay 0600. Agents before 4.0.1 made them 0700 and locked the controller out.
+shared_dirs() {
+  local d
+  for d in "$ETC" "$LIB"; do
+    if [[ -d "$d" ]]; then
+      chown root:root "$d"
+      chmod 0755 "$d"
+    fi
+  done
+}
+
 cmd_update() {
   need_root
   [[ -f "$BIN" ]] || die "nothing is installed yet"
   place_program
+  shared_dirs
   restart_running
 }
 
@@ -328,6 +341,7 @@ cmd_rollback() {
   cp -p "$BIN" "${BIN}.rolled-back"
   mv -f "$PREV" "$BIN"
   ok "back to $("$BIN" version)"
+  shared_dirs
   restart_running
 }
 

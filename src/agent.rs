@@ -102,7 +102,7 @@ pub async fn enroll(url: &str, pin: &str, join: &str, path: &str) -> Result<Stri
     };
     c.check()?;
     if let Some(d) = std::path::Path::new(path).parent() {
-        crate::util::private_dir(&d.to_string_lossy())
+        crate::util::shared_dir(&d.to_string_lossy())
             .map_err(|e| format!("{}: {}", d.display(), e))?;
     }
     let t = serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?;
@@ -184,7 +184,7 @@ fn load_cache() -> Option<Vec<Spec>> {
 
 fn save_cache(specs: &[Spec]) {
     if let Some(d) = std::path::Path::new(CACHE).parent() {
-        if let Err(e) = crate::util::private_dir(&d.to_string_lossy()) {
+        if let Err(e) = crate::util::shared_dir(&d.to_string_lossy()) {
             eprintln!("agent: {}: {}", d.display(), e);
             return;
         }

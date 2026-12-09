@@ -133,7 +133,7 @@ fn load() -> State {
 
 fn save(st: &State) {
     if let Some(d) = std::path::Path::new(STATE).parent() {
-        if let Err(e) = crate::util::private_dir(&d.to_string_lossy()) {
+        if let Err(e) = crate::util::shared_dir(&d.to_string_lossy()) {
             eprintln!("firewall: {}: {}", d.display(), e);
             return;
         }
