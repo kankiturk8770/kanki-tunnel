@@ -80,7 +80,13 @@ pub async fn enroll(url: &str, pin: &str, join: &str, path: &str) -> Result<Stri
         })
         .send()
         .await
-        .map_err(|e| format!("cannot reach the controller at {}: {}", url, e))?;
+        .map_err(|e| {
+            format!(
+                "cannot reach the controller at {}: {}",
+                url,
+                crate::util::error_chain(&e)
+            )
+        })?;
     let status = r.status();
     if !status.is_success() {
         let body = r.text().await.unwrap_or_default();
@@ -134,7 +140,12 @@ async fn sync_once(
         .body(body)
         .send()
         .await
-        .map_err(|e| format!("cannot reach the controller: {}", e))?;
+        .map_err(|e| {
+            format!(
+                "cannot reach the controller: {}",
+                crate::util::error_chain(&e)
+            )
+        })?;
     let status = r.status();
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err("the controller does not know this agent any more (deleted, or enrolled again elsewhere): the tunnels keep running as they are; enroll again with a new join token".into());

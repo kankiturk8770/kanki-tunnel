@@ -3,6 +3,22 @@ use rand::Rng;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Unix time in seconds (UTC)
+/// An error with every cause under it ("error sending request: connection refused"): reqwest's own text hides
+/// whether the port was closed, the address unreachable or TLS refused
+pub fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        let t = c.to_string();
+        if !out.contains(&t) {
+            out.push_str(": ");
+            out.push_str(&t);
+        }
+        cur = c.source();
+    }
+    out
+}
+
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -265,5 +281,24 @@ mod tests {
         assert_eq!(Env::load(&f).expect("load").get_or("KT_DB", ""), "/x");
         assert!(Env::load(&dir.join("none").to_string_lossy()).is_ok());
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    /// The real failure the agent reported only as "error sending request": the cause underneath is shown
+    #[tokio::test]
+    async fn a_refused_connection_says_why() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        drop(l);
+        let e = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{}/", port))
+            .send()
+            .await
+            .expect_err("nothing listens there");
+        let t = super::error_chain(&e);
+        assert!(t.starts_with("error sending request"), "{}", t);
+        assert!(t.to_lowercase().contains("refused"), "{}", t);
     }
 }
