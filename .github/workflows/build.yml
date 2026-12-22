@@ -49,6 +49,12 @@ jobs:
           path: /tmp/fmt.patch
           if-no-files-found: ignore
 
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: No dependency with a known hole
+        run: cargo audit
+
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 

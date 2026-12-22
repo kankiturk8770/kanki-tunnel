@@ -18,7 +18,7 @@
 //! gave up) is *unproven*: few of them are kept, briefly, and the oldest makes room for a new one, so
 //! replays cannot fill the table and lock real clients out.
 
-use super::link::Res;
+use super::link::{held, Gone, Held, Res};
 use super::salamander::Mask;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -189,7 +189,7 @@ impl Drop for ServerObfs {
 /// KCP and the datagram lane -> mask -> client, for one client. The first answer KCP gives proves the peer.
 async fn pump(
     sock: Arc<UdpSocket>,
-    public: Arc<UdpSocket>,
+    public: Arc<Held<UdpSocket>>,
     mask: Arc<Mask>,
     to: SocketAddr,
     mut lane_out: tokio::sync::mpsc::Receiver<Vec<u8>>,
@@ -279,9 +279,10 @@ fn make_room(peers: &mut HashMap<SocketAddr, Peer>, gone: &mut Vec<SocketAddr>) 
     }
 }
 
-pub async fn server(port: u16, token: &str, kcp_local: SocketAddr) -> Res<ServerObfs> {
+pub async fn server(port: u16, token: &str, kcp_local: SocketAddr) -> Res<(ServerObfs, Gone)> {
     let mask = Arc::new(Mask::new(token));
-    let public = Arc::new(deep_socket(format!("0.0.0.0:{}", port)).await?);
+    let (public, gone) = held(deep_socket(format!("0.0.0.0:{}", port)).await?);
+    let public = Arc::new(public);
     // For each real client we open a private loopback socket toward the KCP listener, so KCP sees
     // distinct peers.
     let peers: Arc<Mutex<HashMap<SocketAddr, Peer>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -389,11 +390,12 @@ pub async fn server(port: u16, token: &str, kcp_local: SocketAddr) -> Res<Server
         }
     });
 
-    Ok(ServerObfs {
+    let relay = ServerObfs {
         tasks: vec![main_task, reaper],
         peers,
         ports,
-    })
+    };
+    Ok((relay, gone))
 }
 
 fn drop_ports(ports: &Ports, gone: Vec<SocketAddr>) {

@@ -6,7 +6,7 @@
 //! links. Neither opens a target itself — they only carry the encrypted tunnel, exactly like the
 //! TCP and WebSocket transports.
 
-use super::link::{Bag, BoxIo, Inbox, Raw, Res};
+use super::link::{Bag, BoxIo, Gone, Inbox, Raw, Res};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Endpoint, ServerConfig, TransportConfig};
 use std::net::SocketAddr;
@@ -185,7 +185,7 @@ fn send_lost_ok(c: &quinn::Connection, w: Vec<u8>) -> bool {
 }
 
 /// Accepts the connections of a QUIC endpoint (used by `quic` and by `hq`).
-pub(super) fn accept_loop(endpoint: Endpoint, out: Inbox, sem: Arc<Semaphore>) -> Bag {
+pub(super) fn accept_loop(endpoint: Endpoint, gone: Gone, out: Inbox, sem: Arc<Semaphore>) -> Bag {
     let ep = endpoint.clone();
     let task = tokio::spawn(async move {
         while let Some(incoming) = ep.accept().await {
@@ -199,6 +199,7 @@ pub(super) fn accept_loop(endpoint: Endpoint, out: Inbox, sem: Arc<Semaphore>) -
     Bag {
         tasks: vec![task],
         endpoints: vec![endpoint],
+        ports: vec![gone],
     }
 }
 
@@ -305,7 +306,7 @@ fn kcp_config() -> tokio_kcp::KcpConfig {
 pub async fn serve_kcp(port: u16, token: &str, out: Inbox, sem: Arc<Semaphore>) -> Res<Bag> {
     let mut inner = tokio_kcp::KcpListener::bind(kcp_config(), "127.0.0.1:0").await?;
     let local = inner.local_addr()?;
-    let obfs = super::obfs::server(port, token, local).await?;
+    let (obfs, gone) = super::obfs::server(port, token, local).await?;
     let task = tokio::spawn(async move {
         // the relay lives as long as this loop; when the loop is stopped the relay stops with it
         let ports = obfs.ports.clone();
@@ -345,6 +346,7 @@ pub async fn serve_kcp(port: u16, token: &str, out: Inbox, sem: Arc<Semaphore>) 
     Ok(Bag {
         tasks: vec![task],
         endpoints: vec![],
+        ports: vec![gone],
     })
 }
 

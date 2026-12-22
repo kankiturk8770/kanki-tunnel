@@ -224,7 +224,10 @@ pub(super) async fn serve_conn(
     serve_h2(io, peer, out, Some(permit)).await;
 }
 
-/// The HTTP/2 side of a connection (already past TLS). Runs until the connection ends.
+/// How long the connection of a stopped tunnel has to say so
+const LAST_WORDS: Duration = Duration::from_secs(2);
+
+/// The HTTP/2 side of a connection (already past TLS). Runs until the connection ends or its listener is gone.
 pub(super) async fn serve_h2(
     io: BoxIo,
     peer: String,
@@ -266,6 +269,16 @@ pub(super) async fn serve_h2(
         let next = tokio::select! {
             r = tokio::time::timeout(wait, conn.accept()) => r,
             _ = woken.notified() => continue,
+            // 4.2: the tunnel stopped: its connections go with it. One that stayed took the other end's new links for
+            // up to 20 s, and none of them led anywhere
+            _ = out.closed() => {
+                conn.graceful_shutdown();
+                let end = async { while let Some(Ok(_)) = conn.accept().await {} };
+                if tokio::time::timeout(LAST_WORDS, end).await.is_err() {
+                    eprintln!("tunnel link: the HTTP/2 connection of {} is cut, its links did not end", peer);
+                }
+                break;
+            }
         };
         let next = match next {
             Ok(x) => x,

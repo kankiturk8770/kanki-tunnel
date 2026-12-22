@@ -1062,6 +1062,8 @@ pub async fn serve_faketcp(
     Ok(Bag {
         tasks: vec![task],
         endpoints: vec![],
+        // (packets are read raw: no socket holds the port)
+        ports: vec![],
     })
 }
 

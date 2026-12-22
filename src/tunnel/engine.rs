@@ -189,6 +189,8 @@ struct State {
     /// 3.85: the tunnel was stopped: a link that finishes its handshake afterwards is closed at once, not kept
     /// (it lived on with nobody to use or close it)
     stopped: AtomicBool,
+    /// what the listening side's listener runs on (4.2: `stop` waits until its port is free)
+    door: Mutex<Option<link::Bag>>,
     shared: Arc<Shared>,
     error: Mutex<String>,
     rr: AtomicUsize,
@@ -252,6 +254,16 @@ impl State {
         v.push(s);
         drop(v);
         self.error.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    /// Stops the listener, if there is one, and waits until its port is free
+    async fn close_door(&self) {
+        let bag = self.door.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(b) = bag {
+            if let Err(e) = b.close().await {
+                self.set_err(format!("closing the listener: {}", e));
+                eprintln!("tunnel: closing the listener: {}", e);
+            }
+        }
     }
     fn drop_dead(&self) {
         self.sessions
@@ -318,6 +330,7 @@ impl Running {
         let state = Arc::new(State {
             sessions: Mutex::new(vec![]),
             stopped: AtomicBool::new(false),
+            door: Mutex::new(None),
             shared,
             error: Mutex::new(String::new()),
             rr: AtomicUsize::new(0),
@@ -427,6 +440,8 @@ impl Running {
                 }
             }
         }
+        // (the task that would make a new one is gone)
+        self.state.close_door().await;
     }
 
     /// One live quality measurement right now (the tests; the panel waits for `quality_task`)
@@ -527,7 +542,7 @@ async fn listen_loop(spec: Spec, state: Arc<State>) {
 
 /// Binds the tunnel's port and takes links until accepting fails
 async fn accept_loop(spec: &Arc<Spec>, state: &Arc<State>, hs_slots: &Arc<tokio::sync::Semaphore>) {
-    let mut l = loop {
+    let (mut l, bag) = loop {
         match link::Listener::bind(
             &spec.transport,
             spec.port,
@@ -538,13 +553,14 @@ async fn accept_loop(spec: &Arc<Spec>, state: &Arc<State>, hs_slots: &Arc<tokio:
         )
         .await
         {
-            Ok(l) => break l,
+            Ok(x) => break x,
             Err(e) => {
                 state.set_err(format!("cannot listen on port {}: {}", spec.port, e));
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
         }
     };
+    *state.door.lock().unwrap_or_else(|e| e.into_inner()) = Some(bag);
     {
         let mut e = state.error.lock().unwrap_or_else(|e| e.into_inner());
         if e.starts_with("cannot listen") {
@@ -556,6 +572,7 @@ async fn accept_loop(spec: &Arc<Spec>, state: &Arc<State>, hs_slots: &Arc<tokio:
             Ok(x) => x,
             Err(e) => {
                 state.set_err(format!("port {}: {} (listening again)", spec.port, e));
+                state.close_door().await;
                 return;
             }
         };

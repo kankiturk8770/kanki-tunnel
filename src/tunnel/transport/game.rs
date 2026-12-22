@@ -24,7 +24,7 @@
 //! the KCP stream (TCP of the users, control) goes as plain payloads, `0xF6 | payload`. Duplication is off.
 
 use super::fec::{FecDecoder, FecEncoder, Shard};
-use super::link::{Bag, BoxIo, Inbox, Res};
+use super::link::{held, Bag, BoxIo, Gone, Held, Inbox, Res};
 use super::salamander::Mask;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -750,7 +750,7 @@ struct Lanes {
 
 async fn pump(
     sock: Arc<UdpSocket>,
-    public: Arc<UdpSocket>,
+    public: Arc<Held<UdpSocket>>,
     mask: Arc<Mask>,
     to: SocketAddr,
     g: GameOpts,
@@ -774,9 +774,15 @@ async fn pump(
     }
 }
 
-pub async fn server(port: u16, token: &str, kcp_local: SocketAddr, g: GameOpts) -> Res<ServerGame> {
+pub async fn server(
+    port: u16,
+    token: &str,
+    kcp_local: SocketAddr,
+    g: GameOpts,
+) -> Res<(ServerGame, Gone)> {
     let mask = Arc::new(Mask::new(token));
-    let public = Arc::new(UdpSocket::bind(format!("0.0.0.0:{}", port)).await?);
+    let (public, gone) = held(UdpSocket::bind(format!("0.0.0.0:{}", port)).await?);
+    let public = Arc::new(public);
     mark_ef(&public);
     let peers: Arc<Mutex<HashMap<SocketAddr, Peer>>> = Arc::new(Mutex::new(HashMap::new()));
     let ports: Ports = Arc::new(Mutex::new(HashMap::new()));
@@ -894,11 +900,12 @@ pub async fn server(port: u16, token: &str, kcp_local: SocketAddr, g: GameOpts) 
         }
     });
 
-    Ok(ServerGame {
+    let relay = ServerGame {
         tasks: vec![main_task, reaper],
         peers,
         ports,
-    })
+    };
+    Ok((relay, gone))
 }
 
 // ------------------------------------------------------------------ engine glue
@@ -929,7 +936,7 @@ pub async fn serve_game(
 ) -> Res<Bag> {
     let mut inner = tokio_kcp::KcpListener::bind(game_kcp_config(), "127.0.0.1:0").await?;
     let local = inner.local_addr()?;
-    let relay = server(port, token, local, g).await?;
+    let (relay, gone) = server(port, token, local, g).await?;
     let task = tokio::spawn(async move {
         let ports = relay.ports.clone();
         let _relay = relay;
@@ -966,6 +973,7 @@ pub async fn serve_game(
     Ok(Bag {
         tasks: vec![task],
         endpoints: vec![],
+        ports: vec![gone],
     })
 }
 

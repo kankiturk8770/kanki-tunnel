@@ -774,11 +774,11 @@ fn reconcile() {
             .map(|(w, p)| {
                 (
                     w.tid.clone(),
-                    super::meter::Target::Ping(if w.gre() {
+                    if w.gre() {
                         w.peer_inner()
                     } else {
                         p.to_string()
-                    }),
+                    },
                 )
             })
             .collect(),

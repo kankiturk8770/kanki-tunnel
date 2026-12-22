@@ -1,5 +1,10 @@
 # STATE
 
+## 4.2.0 — a changed tunnel comes back at once
+- `Running::stop` returns when the tunnel's own port is really free (`link::Held`/`Gone`/`Bag::close`: whoever holds the socket, a pump or QUIC's driver, has let go). A tunnel whose settings changed sometimes found its own port taken and stood still for 3 s.
+- `h2`: the HTTP/2 connections of a stopped tunnel end with it (`serve_h2` watches its listener). They stayed, and the other end hung its new links on them: a changed h2 tunnel was away for up to 20 s.
+- `meter.rs` only measures what it can (pings through the kernel tunnels); the echoes of the KANKI-UP and Hysteria2 tunnels removed in 4.0 are gone. CI: `cargo audit`.
+
 ## 4.1.1 — the one minute of a restart (100 % loss) no longer makes a tunnel «bad» for ten minutes (`quality::without_a_cut`).
 
 ## 4.1.0 — tunnels that heal and do not stall

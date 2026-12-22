@@ -638,18 +638,63 @@ pub(super) const PROVEN_AFTER: Duration = Duration::from_millis(400);
 /// link) a listener keeps at the same time. More than this are dropped at once.
 const MAX_PENDING: usize = 256;
 
-/// What a running listener owns: background tasks and QUIC endpoints. Dropping it stops them all
-/// and frees the ports.
+/// A listener's public socket, whoever holds it (the task that reads it, a pump per client, a QUIC driver): the
+/// `Gone` made with it wakes when the last of them has let go, the socket is closed and its port is free.
+pub struct Held<S> {
+    // (dropped in this order: the socket first)
+    sock: S,
+    _here: tokio::sync::mpsc::Sender<std::convert::Infallible>,
+}
+
+/// The other end of a `Held` socket
+pub struct Gone(tokio::sync::mpsc::Receiver<std::convert::Infallible>);
+
+pub fn held<S>(sock: S) -> (Held<S>, Gone) {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    (Held { sock, _here: tx }, Gone(rx))
+}
+
+impl<S> std::ops::Deref for Held<S> {
+    type Target = S;
+    fn deref(&self) -> &S {
+        &self.sock
+    }
+}
+
+/// How long a listener that closes waits for its port (QUIC says goodbye to its connections first)
+const PORT_WAIT: Duration = Duration::from_secs(3);
+
+/// What a running listener owns: background tasks, QUIC endpoints and its public sockets. Dropping it stops them
+/// all; `close` also waits until the ports are free.
 #[derive(Default)]
 pub struct Bag {
     pub tasks: Vec<tokio::task::JoinHandle<()>>,
     pub endpoints: Vec<quinn::Endpoint>,
+    pub ports: Vec<Gone>,
 }
 
 impl Bag {
     pub fn merge(&mut self, mut other: Bag) {
         self.tasks.append(&mut other.tasks);
         self.endpoints.append(&mut other.endpoints);
+        self.ports.append(&mut other.ports);
+    }
+
+    /// Stops everything and waits until the ports are free: whoever binds them next does not find them taken (4.2:
+    /// an aborted task lets go of its socket a moment later, and a tunnel started again in that moment waited three
+    /// seconds for its own port)
+    pub async fn close(mut self) -> Result<(), &'static str> {
+        let ports = std::mem::take(&mut self.ports);
+        drop(self);
+        let all = async {
+            for mut p in ports {
+                // nothing is ever sent: it answers when the socket is closed
+                p.0.recv().await;
+            }
+        };
+        tokio::time::timeout(PORT_WAIT, all)
+            .await
+            .map_err(|_| "its port is still held")
     }
 }
 
@@ -676,11 +721,11 @@ pub type Inbox = tokio::sync::mpsc::Sender<(Raw, String)>;
 /// on it.
 pub struct Listener {
     rx: tokio::sync::mpsc::Receiver<(Raw, String)>,
-    _bag: Bag,
 }
 
 impl Listener {
-    /// Binds the right kind of listener for the transport on `0.0.0.0:port`.
+    /// Binds the right kind of listener for the transport on `0.0.0.0:port`; it takes links as long as the bag that
+    /// comes with it lives.
     /// (`faketcp` listens for raw TCP packets and needs no real TCP socket.)
     pub async fn bind(
         transport: &str,
@@ -689,7 +734,7 @@ impl Listener {
         key: &str,
         token: &str,
         gopt: super::game::GameOpts,
-    ) -> Res<Listener> {
+    ) -> Res<(Listener, Bag)> {
         let (tx, rx) = tokio::sync::mpsc::channel::<(Raw, String)>(64);
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING));
         let mut bag = Bag::default();
@@ -709,7 +754,7 @@ impl Listener {
             "tcp" => bag.merge(serve_tcp(transport, port, None, tx, sem).await?),
             other => return Err(format!("unknown transport: {}", other).into()),
         }
-        Ok(Listener { rx, _bag: bag })
+        Ok((Listener { rx }, bag))
     }
 
     /// Waits for the next connection that is ready for the token handshake, and returns it with
@@ -730,7 +775,7 @@ async fn serve_tcp(
     out: Inbox,
     sem: Arc<tokio::sync::Semaphore>,
 ) -> Res<Bag> {
-    let l = TcpListener::bind(format!("0.0.0.0:{}", port)).await?;
+    let (l, gone) = held(TcpListener::bind(format!("0.0.0.0:{}", port)).await?);
     let transport = transport.to_string();
     let task = tokio::spawn(async move {
         loop {
@@ -775,6 +820,7 @@ async fn serve_tcp(
     Ok(Bag {
         tasks: vec![task],
         endpoints: vec![],
+        ports: vec![gone],
     })
 }
 

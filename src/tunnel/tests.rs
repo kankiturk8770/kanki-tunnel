@@ -752,13 +752,27 @@ async fn game_fec_pro_carries_like_game() {
 /// the other side's links close; the same tunnel started again works
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stopped_tunnel_frees_its_ports_and_leaves_no_link() {
-    let base = 22870;
+    for (transport, base, udp) in [
+        ("tcp", 22870u16, false),
+        ("wss", 22880, false),
+        ("h2", 22890, false),
+        ("kcp", 22900, true),
+        ("game", 22910, true),
+        ("hq", 22920, true),
+    ] {
+        eprintln!("{}:", transport);
+        stop_and_start_again(transport, base, udp).await;
+    }
+}
+
+async fn stop_and_start_again(transport: &str, base: u16, udp: bool) {
     tcp_echo(base + 2).await;
     udp_echo(base + 4).await;
-    let (es, xs) = pair("tcp", "reverse", base, "token-for-tests-0123456789");
+    let (es, xs) = pair(transport, "reverse", base, "token-for-tests-0123456789");
     let entry = Running::start(es.clone());
     let exit = Running::start(xs);
     assert!(wait_links(&entry, 1).await && wait_links(&exit, 1).await);
+    check_tcp(base + 1, 50_000).await;
     entry.stop().await;
     // the user port and the tunnel port are free the moment it returns
     drop(
@@ -766,11 +780,19 @@ async fn a_stopped_tunnel_frees_its_ports_and_leaves_no_link() {
             .await
             .expect("the user port is still held"),
     );
-    drop(
-        TcpListener::bind(("0.0.0.0", base))
-            .await
-            .expect("the tunnel port is still held"),
-    );
+    if udp {
+        drop(
+            UdpSocket::bind(("0.0.0.0", base))
+                .await
+                .expect("the tunnel port is still held"),
+        );
+    } else {
+        drop(
+            TcpListener::bind(("0.0.0.0", base))
+                .await
+                .expect("the tunnel port is still held"),
+        );
+    }
     let mut gone = false;
     for _ in 0..100 {
         if exit.status().links == 0 {

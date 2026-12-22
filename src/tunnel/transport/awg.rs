@@ -853,7 +853,7 @@ pub fn set_desired(want: Vec<AwgSpec>) {
         "awg",
         want.iter()
             .filter(|w| w.role == "entry" && !w.peer_ip.is_empty())
-            .map(|w| (w.tid.clone(), super::meter::Target::Ping(w.peer_ip.clone())))
+            .map(|w| (w.tid.clone(), w.peer_ip.clone()))
             .collect(),
     );
     let run = {

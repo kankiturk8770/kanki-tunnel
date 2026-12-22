@@ -16,7 +16,7 @@
 //!
 //! The key of the mask is the tunnel token, which both ends already share.
 
-use super::link::{Bag, BoxIo, Inbox, Raw, Res};
+use super::link::{held, Bag, BoxIo, Gone, Held, Inbox, Raw, Res};
 use super::quic::{accept_loop, client_config, server_config, QuicIo};
 use super::salamander::Mask;
 use quinn::udp::{RecvMeta, Transmit};
@@ -35,7 +35,7 @@ use tokio::sync::Semaphore;
 
 /// A UDP socket for quinn that masks every datagram it sends and unmasks every one it receives.
 pub struct MaskedSocket {
-    io: tokio::net::UdpSocket,
+    io: Held<tokio::net::UdpSocket>,
     mask: Mask,
 }
 
@@ -47,12 +47,12 @@ impl fmt::Debug for MaskedSocket {
 
 impl MaskedSocket {
     /// Binds a UDP socket on `addr`. Must be called inside the tokio runtime.
-    pub fn bind(addr: SocketAddr, mask: Mask) -> io::Result<Arc<MaskedSocket>> {
+    pub fn bind(addr: SocketAddr, mask: Mask) -> io::Result<(Arc<MaskedSocket>, Gone)> {
         let std_sock = std::net::UdpSocket::bind(addr)?;
         crate::sys::deep_buffers(&std_sock);
         std_sock.set_nonblocking(true)?;
-        let io = tokio::net::UdpSocket::from_std(std_sock)?;
-        Ok(Arc::new(MaskedSocket { io, mask }))
+        let (io, gone) = held(tokio::net::UdpSocket::from_std(std_sock)?);
+        Ok((Arc::new(MaskedSocket { io, mask }), gone))
     }
 }
 
@@ -198,14 +198,14 @@ fn transport() -> Arc<TransportConfig> {
 /// Starts the `hq` server on UDP `0.0.0.0:port`.
 pub async fn serve(port: u16, token: &str, out: Inbox, sem: Arc<Semaphore>) -> Res<Bag> {
     let addr: SocketAddr = format!("0.0.0.0:{}", port).parse()?;
-    let sock = MaskedSocket::bind(addr, Mask::new(token))?;
+    let (sock, gone) = MaskedSocket::bind(addr, Mask::new(token))?;
     let endpoint = Endpoint::new_with_abstract_socket(
         EndpointConfig::default(),
         Some(server_config(transport())?),
         sock,
         Arc::new(TokioRuntime),
     )?;
-    Ok(accept_loop(endpoint, out, sem))
+    Ok(accept_loop(endpoint, gone, out, sem))
 }
 
 /// Dials an `hq` server and opens one bidirectional stream (with the connection's datagram lane).
@@ -216,7 +216,7 @@ pub async fn dial(remote: &str, sni: &str, token: &str) -> Res<Raw> {
     } else {
         "0.0.0.0:0".parse()?
     };
-    let sock = MaskedSocket::bind(bind, Mask::new(token))?;
+    let (sock, _) = MaskedSocket::bind(bind, Mask::new(token))?;
     let mut endpoint = Endpoint::new_with_abstract_socket(
         EndpointConfig::default(),
         None,
@@ -289,9 +289,12 @@ mod tests {
 
     #[tokio::test]
     async fn masked_socket_roundtrip_and_junk() {
-        let a = MaskedSocket::bind("127.0.0.1:0".parse().unwrap(), Mask::new("secret")).unwrap();
-        let b = MaskedSocket::bind("127.0.0.1:0".parse().unwrap(), Mask::new("secret")).unwrap();
-        let wrong = MaskedSocket::bind("127.0.0.1:0".parse().unwrap(), Mask::new("other")).unwrap();
+        let sock = |secret| {
+            MaskedSocket::bind("127.0.0.1:0".parse().unwrap(), Mask::new(secret))
+                .unwrap()
+                .0
+        };
+        let (a, b, wrong) = (sock("secret"), sock("secret"), sock("other"));
         let (aa, ba) = (a.local_addr().unwrap(), b.local_addr().unwrap());
 
         // plain junk from a raw socket, then a masked datagram from the right key: only the second arrives

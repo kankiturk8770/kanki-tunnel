@@ -128,7 +128,8 @@ impl Db {
         Self::setup(c)
     }
 
-    /// An empty database in memory (tests)
+    /// An empty database in memory
+    #[cfg(test)]
     pub fn memory() -> Res<Db> {
         Self::setup(Connection::open_in_memory()?)
     }
@@ -163,21 +164,6 @@ impl Db {
         let mut c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut c)
     }
-}
-
-pub fn meta_get(c: &Connection, k: &str) -> Res<Option<String>> {
-    Ok(
-        c.query_row("SELECT v FROM meta WHERE k = ?1", [k], |r| r.get(0))
-            .optional()?,
-    )
-}
-
-pub fn meta_set(c: &Connection, k: &str, v: &str) -> Res<()> {
-    c.execute(
-        "INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-        [k, v],
-    )?;
-    Ok(())
 }
 
 pub fn agents(c: &Connection) -> Res<Vec<Agent>> {
