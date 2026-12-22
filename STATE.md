@@ -1,5 +1,13 @@
 # STATE
 
+## 4.1.0 — tunnels that heal and do not stall
+- `scripts/tunnels_live.py` + `.github/workflows/live.yml`: every transport for real between two servers made of network namespaces (60 ms, loss, a cut line, restarts, crashes, a controller that is away, strangers, nine idle tunnels) and, part `mixed`, with the last release on one end. The release waits for it.
+- Links: `HELLO` (which run of the other end this is) and `BYE` (it stops). Whichever end stops says goodbye, so the other drops its links at once: a restart of a UDP tunnel took 20–37 s, now a few. An end that does not know the two frames ignores them.
+- h2 without Nagle; 4 MB socket buffers for the datagram transports; window scale in the fake TCP handshake (13 → 65 Mbit/s on the test line), answered only when it was offered, and `sys::loose_windows` (conntrack no longer drops a burst past the window and with it the link); replay window 2048; quiet links get no traffic.
+- `awg`/`fwd`: rules are written whole (`iptables-restore`), looked after every 15 s (`Manager::tend`) and put back when an interface or a rule is gone; nothing is left behind on delete; GRE comes up in any order of the two ends.
+- Agent: firewall re-synced when it changed (`fw::stamp`), closes only what it opened, a repeated fault is logged once in a while.
+- Controller: `door.rs` limits and times out connections per address; a port scan no longer fills the log.
+
 ## 4.0.1 — the agent no longer makes /etc/kanki-tunnel and /var/lib/kanki-tunnel 0700 (util::shared_dir); `install.sh update|rollback` resets them to 0755 so a controller on the same server can read its settings again.
 
 ## 4.0.0 — standalone tunnel service (replaces the old BackPack-based repo)

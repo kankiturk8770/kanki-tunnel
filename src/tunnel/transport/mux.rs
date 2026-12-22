@@ -25,6 +25,23 @@ const PONG: u8 = 9;
 /// "I have the datagram lane" (`dgram.rs`): the entry says it, the exit answers it; an end that
 /// does not know the frame ignores it and the link stays stream-only
 const DGOK: u8 = 10;
+/// "this end is going away" (a restart, a changed tunnel): the other end drops the link at once and makes a new
+/// one. A UDP transport has nothing else that says so, and its users waited out the silence (`DEAD_UDP_MS`)
+const BYE: u8 = 11;
+/// "this is me": the 8 random bytes of this end's run of the tunnel. A link whose other end says something else
+/// than an older link's belongs to a newer run (a crash or a reboot without a BYE): the older links are dead.
+/// An end from before 4.1 knows neither frame and ignores both.
+const HELLO: u8 = 12;
+/// how often a link asks the other end for a sign of life
+const PING_EVERY: Duration = Duration::from_secs(4);
+/// a link that heard nothing for this long gets no new traffic while another one is fresh
+pub const QUIET_MS: u64 = 10_000;
+/// ... and after this long it is given up: a TCP connection rides out a longer outage by itself, a UDP one is
+/// made again in a moment
+const DEAD_TCP_MS: u64 = 30_000;
+const DEAD_UDP_MS: u64 = 20_000;
+/// how long a link stays open after its BYE, so the frame leaves (and is sent again if it was lost)
+const BYE_LINGER: Duration = Duration::from_millis(250);
 /// bytes one stream may have in flight before the other side says it has written them
 const WINDOW: usize = 512 * 1024;
 const CHUNK: usize = 16 * 1024;
@@ -67,9 +84,23 @@ fn frame(t: u8, id: u32, payload: &[u8]) -> Vec<u8> {
 /// (the listening socket, the user's address, last use in ms)
 pub type UdpBack = (Arc<UdpSocket>, SocketAddr, u64);
 
+/// The random name of one run of a tunnel's end
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Run([u8; 8]);
+
+impl Default for Run {
+    fn default() -> Run {
+        Run(rand::random())
+    }
+}
+
 /// Counters shared by every link of one tunnel side.
 #[derive(Default)]
 pub struct Shared {
+    /// which run of this end it is (`HELLO`)
+    pub run: Run,
+    /// every link of this side, for dropping the ones an earlier run of the other end left behind
+    links: Mutex<Vec<std::sync::Weak<Session>>>,
     pub rx_bytes: AtomicU64,
     pub tx_bytes: AtomicU64,
     pub streams: AtomicU64,
@@ -81,6 +112,26 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// The other end of `s` is in its run `peer`: links to an earlier run of it lead nowhere
+    fn hello(&self, s: &Arc<Session>, peer: Run) {
+        *s.peer.lock().unwrap_or_else(|e| e.into_inner()) = Some(peer);
+        let links: Vec<Arc<Session>> = {
+            let mut l = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            l.retain(|w| w.upgrade().is_some_and(|x| x.is_alive()));
+            l.iter().filter_map(|w| w.upgrade()).collect()
+        };
+        for o in links {
+            let old = o
+                .peer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|p| p != peer);
+            if old {
+                o.kill();
+            }
+        }
+    }
+
     fn may_dial(&self, target: &str) -> bool {
         let a = self.allowed.lock().unwrap_or_else(|e| e.into_inner());
         a.contains(target)
@@ -106,6 +157,10 @@ pub struct Session {
     dead_tx: watch::Sender<bool>,
     /// when the writer last put a frame on the link (ms)
     last_tx: AtomicU64,
+    /// silence after which the link is given up (ms)
+    dead_ms: u64,
+    /// the other end's run, once it said it
+    peer: Mutex<Option<Run>>,
     /// exit: UDP flow id -> socket that talks to the target
     udp_out: Mutex<HashMap<u32, ExitFlow>>,
     pub since: u64,
@@ -148,10 +203,25 @@ impl Session {
             alive: AtomicBool::new(true),
             dead_tx,
             last_tx: AtomicU64::new(now_ms()),
+            dead_ms: if lane.is_some() {
+                DEAD_UDP_MS
+            } else {
+                DEAD_TCP_MS
+            },
+            peer: Mutex::new(None),
             udp_out: Mutex::new(HashMap::new()),
             since: wall_ms(),
             lane: Mutex::new(lane.clone()),
         });
+        s.shared
+            .links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(&s));
+        // the first frame of the link: the queue is empty, so it always has room
+        if !s.control(frame(HELLO, 0, &s.shared.run.0)) {
+            eprintln!("tunnel link: the hello could not be queued");
+        }
         tokio::spawn(writer(s.clone(), tx, out_rx));
         tokio::spawn(reader(s.clone(), rx));
         tokio::spawn(keepalive(s.clone()));
@@ -198,6 +268,28 @@ impl Session {
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
+    }
+
+    /// How long nothing came from the other end (ms)
+    pub fn quiet_ms(&self) -> u64 {
+        now_ms().saturating_sub(self.last_rx.load(Ordering::Relaxed))
+    }
+
+    /// Tells the other end that this one goes away, and closes the link once that left. Waits for a place in the
+    /// queue no longer than the link would stay open anyway.
+    pub async fn bye(&self) {
+        let sent = tokio::time::timeout(BYE_LINGER, self.out.send(frame(BYE, 0, &[]))).await;
+        if !matches!(sent, Ok(Ok(()))) {
+            // a link that takes nothing any more: the other end finds out by the silence
+            self.kill();
+            return;
+        }
+        if tokio::time::timeout(4 * BYE_LINGER, self.closed())
+            .await
+            .is_err()
+        {
+            self.kill();
+        }
     }
 
     /// Waits until the link is gone.
@@ -381,7 +473,6 @@ impl Session {
     }
 }
 
-/// How long a dead link may take to close its socket gracefully
 /// Returns once the session is dead, also when it died before this task subscribed (`changed` alone only sees
 /// a kill that comes later, and a link killed as it came up kept its connection open)
 async fn died(dead: &mut watch::Receiver<bool>) {
@@ -395,6 +486,7 @@ async fn died(dead: &mut watch::Receiver<bool>) {
     }
 }
 
+/// How long a dead link may take to close its socket gracefully
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 async fn writer(s: Arc<Session>, mut tx: Tx, mut out_rx: mpsc::Receiver<Vec<u8>>) {
@@ -407,6 +499,10 @@ async fn writer(s: Arc<Session>, mut tx: Tx, mut out_rx: mpsc::Receiver<Vec<u8>>
                     break;
                 }
                 s.last_tx.store(now_ms(), Ordering::Relaxed);
+                if f.first() == Some(&BYE) {
+                    tokio::time::sleep(BYE_LINGER).await;
+                    break;
+                }
             }
             _ = died(&mut dead) => break,
         }
@@ -558,6 +654,12 @@ async fn handle(s: &Arc<Session>, f: &[u8]) {
                 }
             }
         }
+        BYE => s.kill(),
+        HELLO if p.len() == 8 => {
+            let mut run = [0u8; 8];
+            run.copy_from_slice(p);
+            s.shared.hello(s, Run(run));
+        }
         // a full queue: no PONG this time (the next PING is answered; a lost one only skips a sample)
         PING => {
             s.control(frame(PONG, 0, p));
@@ -575,14 +677,14 @@ async fn keepalive(s: Arc<Session>) {
     let mut dead = s.dead_tx.subscribe();
     loop {
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(8)) => {}
+            _ = tokio::time::sleep(PING_EVERY) => {}
             _ = died(&mut dead) => return,
         }
         if !s.is_alive() {
             return;
         }
-        if now_ms().saturating_sub(s.last_rx.load(Ordering::Relaxed)) > 30_000 {
-            // nothing came back for 30 s: the path is stalled, give the link up so a new one is made
+        if s.quiet_ms() > s.dead_ms {
+            // nothing came back for that long: the path is stalled, give the link up so a new one is made
             s.kill();
             return;
         }
@@ -722,6 +824,7 @@ async fn exit_flow(
     };
     let sock = match tokio::time::timeout(Duration::from_secs(5), async {
         let sock = UdpSocket::bind(bind).await?;
+        crate::sys::deep_buffers(&sock);
         sock.connect(target.as_str()).await?;
         Ok::<_, std::io::Error>(sock)
     })
@@ -792,7 +895,6 @@ fn forget_flow(s: &Session, id: u32, gen: u64) {
     }
 }
 
-/// Copies one TCP connection both ways through the mux, with flow control.
 /// TCP keepalive on a user's (or a target's) connection: a phone that vanished without closing (a
 /// mobile network that dropped it, a NAT that forgot it) is found within a few minutes, so its stream,
 /// task and socket go instead of waiting forever on a read that never comes
@@ -806,6 +908,7 @@ fn keepalive_on(tcp: &TcpStream) {
     }
 }
 
+/// Copies one TCP connection both ways through the mux, with flow control
 async fn pipe(
     s: Arc<Session>,
     id: u32,
@@ -882,6 +985,17 @@ mod tests {
 
     /// A raw link: the exit side as a Session, the other end bare (it sends whatever frames the test wants)
     async fn exit_and_raw(allowed: &[&str]) -> (Arc<Session>, Tx, Rx) {
+        let shared = Arc::new(Shared::default());
+        shared
+            .allowed
+            .lock()
+            .unwrap()
+            .extend(allowed.iter().map(|x| x.to_string()));
+        exit_with(shared).await
+    }
+
+    /// The same as one more link of the tunnel side `shared`
+    async fn exit_with(shared: Arc<Shared>) -> (Arc<Session>, Tx, Rx) {
         let (a, b) = tokio::io::duplex(1 << 22);
         let (ra, rb) = (
             super::super::link::Raw::Stream(Box::new(a)),
@@ -893,13 +1007,51 @@ mod tests {
         );
         let (etx, erx, _) = x.expect("exit handshake");
         let (ctx, crx, _) = y.expect("entry handshake");
-        let shared = Arc::new(Shared::default());
-        shared
-            .allowed
-            .lock()
-            .unwrap()
-            .extend(allowed.iter().map(|x| x.to_string()));
         (Session::start_with(etx, erx, false, shared, None), ctx, crx)
+    }
+
+    /// 4.1: an end that restarts says so (BYE), and one that crashed is known by its new run (HELLO): its old links
+    /// are dropped at once instead of taking traffic until their silence ends them
+    #[tokio::test]
+    async fn the_links_of_an_earlier_run_go_at_once() {
+        let shared = Arc::new(Shared::default());
+        let (a, mut atx, mut arx) = exit_with(shared.clone()).await;
+        let (b, mut btx, _brx) = exit_with(shared.clone()).await;
+        let (old, mut otx, _orx) = exit_with(shared.clone()).await;
+        // this end names its run as the first thing on a link
+        let hi = next_of(&mut arx, HELLO, 2000).await.expect("a hello");
+        assert_eq!(hi[5..], shared.run.0);
+        let gone = |s: Arc<Session>| async move {
+            tokio::time::timeout(Duration::from_secs(2), s.closed())
+                .await
+                .is_ok()
+        };
+        // two links of the other end's first run, and one of an end that knows no HELLO
+        for tx in [&mut atx, &mut btx] {
+            tx.send(&frame(HELLO, 0, b"first-01")).await.unwrap();
+        }
+        tx_ping(&mut atx).await;
+        assert!(next_of(&mut arx, PONG, 2000).await.is_some() && a.is_alive() && b.is_alive());
+        // it crashed and is back: one new link is enough to end both old ones
+        let (c, mut ctx, mut crx) = exit_with(shared.clone()).await;
+        ctx.send(&frame(HELLO, 0, b"second-2")).await.unwrap();
+        assert!(gone(a).await && gone(b).await);
+        assert!(c.is_alive() && old.is_alive());
+        // a restart that says goodbye ends its link by itself
+        otx.send(&frame(BYE, 0, &[])).await.unwrap();
+        assert!(gone(old).await);
+        // and this end says it too, before it closes
+        let leaving = c.clone();
+        let bye = tokio::spawn(async move { leaving.bye().await });
+        assert!(next_of(&mut crx, BYE, 2000).await.is_some());
+        bye.await.unwrap();
+        assert!(!c.is_alive());
+    }
+
+    async fn tx_ping(tx: &mut Tx) {
+        tx.send(&frame(PING, 0, &now_ms().to_be_bytes()))
+            .await
+            .unwrap();
     }
 
     /// A session killed before its tasks first ran (a link that came up as the tunnel stopped) still closes its

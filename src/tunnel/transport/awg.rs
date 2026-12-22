@@ -420,7 +420,19 @@ pub fn render(s: &AwgSpec) -> String {
         down.push(del);
     };
     // -w: wait for the xtables lock (another rule change at the same moment failed the whole PostUp line)
-    let ipt = |a: &str| format!("iptables -w {} || true", a);
+    let ipt = |a: &str| {
+        let del = format!("iptables -w {} || true", a);
+        // a rule that is still there is not added twice: an interface that vanished without its PostDown
+        // left its rules behind, and every new start added a copy that nothing removed any more
+        match a
+            .strip_prefix("-I ")
+            .map(|r| format!("-C {}", r))
+            .or_else(|| a.contains(" -A ").then(|| a.replacen(" -A ", " -C ", 1)))
+        {
+            Some(there) => format!("iptables -w {} 2>/dev/null || {}", there, del),
+            None => del,
+        }
+    };
     // let the traffic through the interface
     both(
         ipt("-I FORWARD -i %i -j ACCEPT"),
@@ -556,6 +568,8 @@ struct Shared {
     /// the last try to install the tools and when (a failure is tried again after `INSTALL_RETRY`)
     installed: Option<(Result<(), String>, Instant)>,
     since: HashMap<String, u64>,
+    /// when the other end's name was last checked (`follow_name`)
+    looked: HashMap<String, Instant>,
 }
 
 fn shared() -> &'static Mutex<Shared> {
@@ -640,6 +654,67 @@ fn up_now(iface: &str) -> bool {
     run("awg", &["show", iface], 10).0
 }
 
+/// seconds without a handshake after which the other end's name is looked up again
+const STALE_HANDSHAKE: i64 = 150;
+
+/// WireGuard keeps the address a name had when the interface came up: when the other end moved (its
+/// handshakes stopped) the name is looked up again and the peer sent there
+fn follow_name(w: &AwgSpec) {
+    let named = w
+        .endpoint
+        .rsplit_once(':')
+        .map(|(h, _)| h.trim_start_matches('[').trim_end_matches(']'))
+        .is_some_and(|h| h.parse::<std::net::IpAddr>().is_err());
+    if !named {
+        return;
+    }
+    let (_, out) = run("awg", &["show", &w.iface, "latest-handshakes"], 10);
+    let last: i64 = out
+        .split_whitespace()
+        .nth(1)
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0);
+    if crate::util::now() - last > STALE_HANDSHAKE {
+        logged(
+            &format!("awg tunnel {}", w.iface),
+            "awg",
+            &[
+                "set",
+                &w.iface,
+                "peer",
+                &w.peer_pub,
+                "endpoint",
+                &w.endpoint,
+            ],
+            30,
+        );
+    }
+}
+
+/// How many firewall rules naming the interface the .conf `text` adds, per table (filter, nat)
+fn own_rules(text: &str) -> (usize, usize) {
+    let of = |nat: bool| {
+        text.lines()
+            .filter(|l| l.starts_with("PostUp = iptables") && l.contains(" %i "))
+            .filter(|l| l.contains("-t nat") == nat)
+            .count()
+    };
+    (of(false), of(true))
+}
+
+/// Whether the interface's own firewall rules are all still there (another program may have flushed them)
+fn rules_whole(iface: &str, text: &str) -> bool {
+    let want = own_rules(text);
+    let have = |args: &[&str]| {
+        run("iptables", args, 20)
+            .1
+            .lines()
+            .filter(|l| l.split_whitespace().any(|w| w == iface))
+            .count()
+    };
+    have(&["-w", "-S"]) >= want.0 && have(&["-w", "-t", "nat", "-S"]) >= want.1
+}
+
 fn down(iface: &str) {
     logged(
         &format!("awg tunnel {}", iface),
@@ -698,7 +773,7 @@ fn reconcile() {
                     .map(|t| t == text)
                     .unwrap_or(false);
                 let up = up_now(&w.iface);
-                if !same || !up {
+                if !same || !up || !rules_whole(&w.iface, &text) {
                     if up {
                         down(&w.iface);
                     }
@@ -715,6 +790,7 @@ fn reconcile() {
                             down(&w.iface);
                         } else {
                             eprintln!("awg tunnel {}: up", w.iface);
+                            guard().looked.insert(w.iface.clone(), Instant::now());
                             guard()
                                 .since
                                 .insert(w.iface.clone(), crate::util::now() as u64);
@@ -722,6 +798,14 @@ fn reconcile() {
                     }
                 }
                 if err.is_empty() {
+                    let due = guard()
+                        .looked
+                        .get(&w.iface)
+                        .is_none_or(|t| t.elapsed().as_secs() as i64 > STALE_HANDSHAKE);
+                    if due {
+                        guard().looked.insert(w.iface.clone(), Instant::now());
+                        follow_name(w);
+                    }
                     // delay to the other end of the link (only meaningful once it answers)
                     let (ok, out) = run(
                         "ping",
@@ -738,7 +822,15 @@ fn reconcile() {
     }
 }
 
-/// Called every few seconds with the interfaces this server should have. Work runs on a background
+/// The wanted interfaces are checked again (`set_desired` with the same list: it looks every 20 s at most)
+pub fn tend() {
+    let want = guard().want.clone();
+    if !want.is_empty() {
+        set_desired(want);
+    }
+}
+
+/// Takes the interfaces this server should have. Work runs on a background
 /// thread (the first run may install packages), so the agent keeps reporting meanwhile.
 pub fn set_desired(want: Vec<AwgSpec>) {
     // the interface name and the peer address go into shell commands: only names this panel makes
@@ -895,6 +987,34 @@ mod tests {
                 && !c.contains("touch")
                 && !c.contains("PostUp = rm")
         );
+    }
+
+    /// 4.1: a rule that is still there (the interface vanished without its PostDown) is not added a second time,
+    /// and the rules an interface must have are counted from the same text that makes them
+    #[test]
+    fn a_new_start_adds_no_second_copy_of_a_rule() {
+        let s = AwgSpec {
+            iface: "kawg1".into(),
+            role: "entry".into(),
+            address: "10.88.1.1/30".into(),
+            peer_ip: "10.88.1.2".into(),
+            fwd_tcp: vec!["8443:443".into()],
+            ..Default::default()
+        };
+        let c = render(&s);
+        for l in c.lines().filter(|l| l.starts_with("PostUp = iptables")) {
+            let (probe, add) = l["PostUp = ".len()..]
+                .split_once(" 2>/dev/null || ")
+                .unwrap_or_else(|| panic!("no probe: {l}"));
+            assert_eq!(
+                probe.replace(" -C ", " "),
+                add.trim_end_matches(" || true")
+                    .replacen(" -I ", " ", 1)
+                    .replacen(" -A ", " ", 1)
+            );
+        }
+        // FORWARD in and out; the entry's MASQUERADE (its DNAT rule names no interface)
+        assert_eq!(own_rules(&c), (2, 1));
     }
 
     /// The entry reaches only the forwarded ports and the routes it was given on the exit: never SSH, the panel or

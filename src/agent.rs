@@ -15,6 +15,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_BACKOFF_SECS: u64 = 60;
 /// the controller cannot make an agent sync faster or slower than this
 const EVERY_RANGE: (u64, u64) = (2, 60);
+/// a controller that stays away is said twice, then once in this many tries (about every ten minutes)
+const QUIET_FAILS: u32 = 10;
 /// most specs an agent takes from one answer
 const MAX_SPECS: usize = 512;
 
@@ -208,6 +210,11 @@ async fn apply(mgr: &Manager, specs: Vec<Spec>) {
     }
 }
 
+/// Whether the `fails`-th failed sync in a row is worth a line in the log
+fn worth_saying(fails: u32) -> bool {
+    fails <= 2 || fails.is_multiple_of(QUIET_FAILS)
+}
+
 /// The wait after `fails` failed syncs in a row: doubling from 2 s up to a minute, with jitter
 fn backoff(fails: u32) -> Duration {
     let base = 2u64.saturating_pow(fails.min(6)).min(MAX_BACKOFF_SECS);
@@ -236,6 +243,7 @@ pub async fn run(path: &str) -> Result<(), String> {
     tokio::pin!(stop);
     let mut fails = 0u32;
     let mut wait = Duration::ZERO;
+    let mut fw_seen = crate::fw::stamp();
     loop {
         tokio::select! {
             _ = &mut stop => break,
@@ -248,13 +256,17 @@ pub async fn run(path: &str) -> Result<(), String> {
         match sync_once(&http, &c, &req).await {
             Ok(s) => {
                 if fails > 0 {
-                    eprintln!("agent: the controller answers again");
+                    eprintln!(
+                        "agent: the controller answers again (after {} failed syncs)",
+                        fails
+                    );
                 }
                 fails = 0;
                 if last.as_ref() != Some(&s.specs) {
                     eprintln!("agent: {} tunnel(s) from the controller", s.specs.len());
                     save_cache(&s.specs);
                     apply(&mgr, s.specs.clone()).await;
+                    fw_seen = crate::fw::stamp();
                     last = Some(s.specs);
                 }
                 wait = Duration::from_secs(s.every.clamp(EVERY_RANGE.0, EVERY_RANGE.1));
@@ -262,15 +274,28 @@ pub async fn run(path: &str) -> Result<(), String> {
             Err(e) => {
                 fails = fails.saturating_add(1);
                 wait = backoff(fails);
-                eprintln!(
-                    "agent: sync failed ({} in a row, next in {} s): {}",
-                    fails,
-                    wait.as_secs(),
-                    e
-                );
+                if worth_saying(fails) {
+                    eprintln!(
+                        "agent: sync failed ({} in a row, next in {} s): {}",
+                        fails,
+                        wait.as_secs(),
+                        e
+                    );
+                }
             }
         }
+        // what other programs undo is put back, with or without a controller: interfaces and rules of the
+        // kernel tunnels, and the ports of a firewall that was turned on or changed since
+        mgr.tend();
+        if let Some(specs) = last.as_ref().filter(|_| fw_seen != crate::fw::stamp()) {
+            let specs = specs.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || crate::fw::sync(&specs)).await {
+                eprintln!("agent: firewall task: {}", e);
+            }
+            fw_seen = crate::fw::stamp();
+        }
     }
+    mgr.leave().await;
     eprintln!("kanki-tunnel agent stopped (the kernel tunnels stay until `kanki-tunnel down`)");
     Ok(())
 }
@@ -299,6 +324,16 @@ mod tests {
                 b
             );
         }
+    }
+
+    /// a controller that is away for a day is a few lines an hour, not one per try
+    #[test]
+    fn a_controller_that_stays_away_does_not_fill_the_log() {
+        assert!(worth_saying(1) && worth_saying(2));
+        let tries_a_day = 24 * 3600 / MAX_BACKOFF_SECS as u32;
+        let lines = (1..=tries_a_day).filter(|n| worth_saying(*n)).count();
+        assert!(lines <= 150, "{}", lines);
+        assert!(lines >= 24, "{}", lines);
     }
 
     #[test]

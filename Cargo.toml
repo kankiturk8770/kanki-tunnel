@@ -1,6 +1,6 @@
 [package]
 name = "kanki-tunnel"
-version = "4.0.1"
+version = "4.1.0"
 edition = "2021"
 license = "Proprietary"
 publish = false
@@ -44,6 +44,9 @@ tower = { version = "0.5", features = ["util"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 # agent and panel client: pinned TLS to the controller
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
 
 [profile.release]
 opt-level = 3

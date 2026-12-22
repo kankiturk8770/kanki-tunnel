@@ -148,6 +148,13 @@ fn save(st: &State) {
     }
 }
 
+/// When ufw's switch and its rules were last written: a change means the wanted ports are looked at again
+/// (turned on after the tunnels were made, or a rule taken out by hand)
+pub fn stamp() -> [Option<std::time::SystemTime>; 2] {
+    ["/etc/ufw/ufw.conf", "/etc/ufw/user.rules"]
+        .map(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok())
+}
+
 fn ufw_here() -> bool {
     crate::sys::have("ufw")
 }
@@ -200,9 +207,8 @@ pub fn sync(specs: &[Spec]) {
             let open = status
                 .lines()
                 .any(|l| l.split_whitespace().next() == Some(r.as_str()) && l.contains("ALLOW"));
-            if open {
-                st.opened.insert(r.clone());
-            } else if crate::sys::logged("firewall", "ufw", &["allow", r], UFW_SECS) {
+            // a rule that is there already is not this agent's (the owner's, the node's): it is never closed here
+            if !open && crate::sys::logged("firewall", "ufw", &["allow", r], UFW_SECS) {
                 eprintln!("firewall: opened {}", r);
                 st.opened.insert(r.clone());
             }

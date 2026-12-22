@@ -488,27 +488,76 @@ fn ipt(table: &str, args: &[String]) -> (bool, String) {
     run("iptables", &a)
 }
 
-/// our chains exist and hang from the built-in ones (once); `empty` = no tunnel: they go away
-fn chains(empty: bool) {
+/// no tunnel is left: our chains go away, with the jumps into them
+fn drop_chains() {
     for (table, ch, from) in CHAINS {
-        let jump = s(&[from, "-j", ch]);
-        let there = ipt(table, &s(&["-S", ch])).0;
-        if empty {
-            while ipt(table, &[vec!["-D".to_string()], jump.clone()].concat()).0 {}
-            if there {
-                must_ipt(table, &s(&["-F", ch]));
-                must_ipt(table, &s(&["-X", ch]));
-            }
+        if !ipt(table, &s(&["-S", ch])).0 {
             continue;
         }
-        if !there {
-            must_ipt(table, &s(&["-N", ch]));
-        }
+        let jump = s(&[from, "-j", ch]);
+        while ipt(table, &[vec!["-D".to_string()], jump.clone()].concat()).0 {}
         must_ipt(table, &s(&["-F", ch]));
-        if !ipt(table, &[vec!["-C".to_string()], jump.clone()].concat()).0 {
-            must_ipt(table, &[vec!["-I".to_string()], jump.clone()].concat());
+        must_ipt(table, &s(&["-X", ch]));
+    }
+}
+
+/// The `iptables-restore --noflush` text of each table: our chains with exactly `rules` in them. A table is
+/// changed in one step, so no packet ever meets a half-made chain (a flush followed by one call per rule
+/// left the users of the other tunnels without theirs for that long)
+fn restore_text(rules: &[Rule]) -> Vec<(&'static str, String)> {
+    let mut out: Vec<(&'static str, String)> = vec![];
+    for (table, _, _) in CHAINS {
+        if out.iter().any(|(t, _)| t == table) {
+            continue;
+        }
+        let mut text = format!("*{}\n", table);
+        for (_, ch, _) in CHAINS.iter().filter(|(t, _, _)| t == table) {
+            text.push_str(&format!(":{} - [0:0]\n", ch));
+        }
+        for (_, args) in rules.iter().filter(|(t, _)| t == table) {
+            text.push_str(&args.join(" "));
+            text.push('\n');
+        }
+        text.push_str("COMMIT\n");
+        out.push((table, text));
+    }
+    out
+}
+
+/// Puts `rules` into our chains; the error of the first table that did not take them
+fn fill_chains(rules: &[Rule]) -> Result<(), String> {
+    for (table, text) in restore_text(rules) {
+        let (ok, out) = super::sys::run_in("iptables-restore", &["-w", "--noflush"], &text, 30);
+        if !ok {
+            return Err(format!(
+                "iptables ({}): {}",
+                table,
+                super::sys::last_line(&out)
+            ));
         }
     }
+    keep_first();
+    Ok(())
+}
+
+/// Whether each of our chains still holds its rules (another program may have flushed or removed them)
+fn chains_whole(rules: &[Rule]) -> bool {
+    CHAINS.iter().all(|(table, ch, _)| {
+        let want = rules
+            .iter()
+            .filter(|(t, a)| t == table && a.get(1).is_some_and(|c| c == ch))
+            .count();
+        let (ok, list) = ipt(table, &s(&["-S", ch]));
+        ok && list.lines().filter(|l| l.starts_with("-A ")).count() == want
+    })
+}
+
+/// Whether the GRE links of `ready` are there, up, and point at the right server
+fn links_whole(ready: &[(FwdSpec, Ipv4Addr)]) -> bool {
+    ready.iter().filter(|(w, _)| w.gre()).all(|(w, peer)| {
+        let (ok, d) = run("ip", &s(&["-d", "link", "show", &w.iface()]));
+        ok && d.contains(&format!("remote {}", peer)) && d.contains(",UP")
+    })
 }
 
 /// our jumps stay first in the built-in chains: a firewall turned on later (ufw) puts its own in front,
@@ -555,10 +604,10 @@ fn gre_links(want: &[(FwdSpec, Ipv4Addr)]) -> HashMap<String, String> {
     }
     for (w, peer) in want.iter().filter(|(w, _)| w.gre()) {
         let name = w.iface();
-        let (_, d) = run("ip", &s(&["-d", "link", "show", &name]));
-        let right = d.contains(&format!("remote {}", peer));
+        let (there, d) = run("ip", &s(&["-d", "link", "show", &name]));
+        let right = there && d.contains(&format!("remote {}", peer));
         if !right {
-            if d.contains(&name) {
+            if there {
                 must("ip", &s(&["link", "del", &name]));
             }
             let (ok, out) = run(
@@ -629,10 +678,19 @@ fn reconcile() {
     let peers_now: HashMap<String, Ipv4Addr> =
         ready.iter().map(|(w, ip)| (w.tid.clone(), *ip)).collect();
     // a round that failed somewhere is tried again (a module loaded, an address learned since)
-    let same = applied.as_ref() == Some(&want)
+    let mut same = applied.as_ref() == Some(&want)
         && guard().peers == peers_now
         && guard().errors.values().all(|e| e.is_empty())
         && errors.is_empty();
+    if same && !want.is_empty() {
+        let all: Vec<Rule> = ready.iter().flat_map(|(w, p)| rules(w, *p)).collect();
+        if !links_whole(&ready) || !chains_whole(&all) {
+            eprintln!(
+                "direct tunnel: another program changed its rules or links: they are put back"
+            );
+            same = false;
+        }
+    }
     if !same {
         // routes into links of the last round that this one does not make again
         let new_routes: Vec<(String, String)> = ready
@@ -654,40 +712,36 @@ fn reconcile() {
             );
         }
         if want.is_empty() {
-            chains(true);
+            drop_chains();
             gre_links(&[]);
         } else {
             must("sysctl", &s(&["-w", "net.ipv4.ip_forward=1"]));
             errors.extend(gre_links(&ready));
-            chains(false);
-            for (w, peer) in &ready {
-                if errors.contains_key(&w.tid) {
+            let good: Vec<&(FwdSpec, Ipv4Addr)> = ready
+                .iter()
+                .filter(|(w, _)| !errors.contains_key(&w.tid))
+                .collect();
+            let all: Vec<Rule> = good.iter().flat_map(|(w, p)| rules(w, *p)).collect();
+            let filled = fill_chains(&all);
+            for (w, peer) in good {
+                if let Err(e) = &filled {
+                    errors.insert(w.tid.clone(), e.clone());
                     continue;
                 }
-                for (table, args) in rules(w, *peer) {
-                    if table == "route" {
-                        if !must(
-                            "ip",
-                            &s(&[
-                                "route",
-                                "replace",
-                                &format!("{}/32", args[0]),
-                                "dev",
-                                &w.iface(),
-                            ]),
-                        ) {
-                            errors.insert(
-                                w.tid.clone(),
-                                format!("the route to {} could not be set", args[0]),
-                            );
-                        }
-                        continue;
-                    }
-                    let (ok, out) = ipt(table, &args);
-                    if !ok {
+                for (_, args) in rules(w, *peer).iter().filter(|(t, _)| *t == "route") {
+                    if !must(
+                        "ip",
+                        &s(&[
+                            "route",
+                            "replace",
+                            &format!("{}/32", args[0]),
+                            "dev",
+                            &w.iface(),
+                        ]),
+                    ) {
                         errors.insert(
                             w.tid.clone(),
-                            format!("iptables: {}", out.lines().last().unwrap_or("failed")),
+                            format!("the route to {} could not be set", args[0]),
                         );
                     }
                 }
@@ -736,7 +790,11 @@ fn reconcile() {
         } else {
             peer.to_string()
         };
-        let (_, out) = run("ping", &s(&["-n", "-c", "1", "-W", "1", "--", &to]));
+        // three tries: a line that loses packets is not a link that is down
+        let (_, out) = run(
+            "ping",
+            &s(&["-n", "-c", "3", "-i", "0.2", "-W", "1", "--", &to]),
+        );
         let rtt = super::sys::ping_ms(&out);
         let mut g = guard();
         match rtt {
@@ -750,7 +808,15 @@ fn reconcile() {
     }
 }
 
-/// Called every few seconds with the direct tunnels of this server; the work runs on a thread of its own
+/// The wanted tunnels are checked again (`set_desired` with the same list: it looks every 15 s at most)
+pub fn tend() {
+    let want = guard().want.clone();
+    if !want.is_empty() {
+        set_desired(want);
+    }
+}
+
+/// Takes the direct tunnels of this server; the work runs on a thread of its own
 pub fn set_desired(want: Vec<FwdSpec>) {
     // only values that can go into the commands as they are
     let want: Vec<FwdSpec> = want
@@ -766,10 +832,11 @@ pub fn set_desired(want: Vec<FwdSpec>) {
     let run_now = {
         let mut g = guard();
         let changed = g.want != want;
-        let stale = g
-            .stamp
-            .map(|t| t.elapsed() > Duration::from_secs(15))
-            .unwrap_or(true);
+        // a link that does not answer yet (the other server is still making it, the line was cut) is asked again
+        // sooner, so it is not called down longer than it is
+        let answers = g.want.iter().all(|w| g.rtt.contains_key(&w.tid));
+        let every = Duration::from_secs(if answers { 15 } else { 4 });
+        let stale = g.stamp.map(|t| t.elapsed() > every).unwrap_or(true);
         if changed {
             g.want = want;
         }
@@ -1078,6 +1145,39 @@ mod tests {
         assert!(!busy().load(Ordering::SeqCst));
     }
 
+    /// 4.1: every table is written in one step, holds each of our chains (an empty one too) and exactly the
+    /// rules of the wanted tunnels
+    #[test]
+    fn a_table_changes_in_one_step() {
+        let w = FwdSpec {
+            tid: "t5".into(),
+            role: "entry".into(),
+            mode: "nat".into(),
+            peer: "203.0.113.7".into(),
+            tcp: vec!["8443:443".into()],
+            ..Default::default()
+        };
+        let all = rules(&w, "203.0.113.7".parse().unwrap());
+        let text = restore_text(&all);
+        assert_eq!(
+            text.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            vec!["nat", "filter", "mangle"]
+        );
+        for (table, ch, _) in CHAINS {
+            let (_, t) = text.iter().find(|(x, _)| x == table).expect("table");
+            assert!(t.starts_with(&format!("*{}\n", table)) && t.ends_with("COMMIT\n"));
+            assert_eq!(t.matches(&format!(":{} - [0:0]\n", ch)).count(), 1);
+        }
+        let lines: usize = text
+            .iter()
+            .map(|(_, t)| t.lines().filter(|l| l.starts_with("-A ")).count())
+            .sum();
+        assert_eq!(lines, all.len());
+        assert!(text[0]
+            .1
+            .contains("-A KFWD-PRE -p tcp --dport 8443 -m addrtype --dst-type LOCAL -j DNAT --to-destination 203.0.113.7:443\n"));
+    }
+
     /// values that are not addresses or ports never reach a command
     #[test]
     fn only_clean_values_reach_the_commands() {
@@ -1111,51 +1211,5 @@ mod tests {
             resolve("1.2.3.4; reboot").is_none()
                 && resolve("203.0.113.7:443") == Some("203.0.113.7".parse().unwrap())
         );
-    }
-}
-
-/// The real thing in network namespaces (scripts/kfwd_lab.sh): applies the tunnel of KFWD_LAB (json FwdSpec) in the
-/// namespace it runs in, waits for the file KFWD_STOP, then removes it and checks nothing of it is left.
-#[cfg(test)]
-mod lab {
-    use super::*;
-
-    #[test]
-    #[ignore]
-    fn kfwd_lab() {
-        let Ok(spec) = std::env::var("KFWD_LAB") else {
-            return;
-        };
-        let w: FwdSpec = serde_json::from_str(&spec).expect("KFWD_LAB json");
-        let stop = std::env::var("KFWD_STOP").unwrap_or_else(|_| "/tmp/kfwd.stop".into());
-        set_desired(vec![w.clone()]);
-        let t0 = Instant::now();
-        loop {
-            std::thread::sleep(Duration::from_millis(300));
-            let st = statuses();
-            if std::path::Path::new(&stop).exists() || t0.elapsed() > Duration::from_secs(120) {
-                eprintln!(
-                    "kfwd lab {}: status {:?}",
-                    w.role,
-                    st.first().map(|s| (
-                        s.links,
-                        s.rtt_ms,
-                        s.tx_bytes,
-                        s.rx_bytes,
-                        s.quality.clone(),
-                        s.error.clone()
-                    ))
-                );
-                break;
-            }
-        }
-        guard().stamp = None;
-        set_desired(vec![]);
-        std::thread::sleep(Duration::from_secs(2));
-        let (_, rules) = run("iptables-save", &[]);
-        let (_, links) = run("ip", &s(&["-o", "link", "show"]));
-        assert!(!rules.contains("KFWD"), "rules left behind:\n{}", rules);
-        assert!(!links.contains("kfg"), "links left behind:\n{}", links);
-        eprintln!("kfwd lab {}: clean after removal", w.role);
     }
 }

@@ -39,6 +39,18 @@ const MAX_UNPROVEN: usize = 64;
 /// how often quiet peers are looked for
 const REAP_EVERY: Duration = Duration::from_secs(5);
 
+/// Where a relay's private sockets listen
+pub(super) const LOOPBACK: &str = "127.0.0.1:0";
+
+/// A UDP socket of a relay, with deep buffers
+pub(super) async fn deep_socket(
+    addr: impl tokio::net::ToSocketAddrs,
+) -> std::io::Result<UdpSocket> {
+    let s = UdpSocket::bind(addr).await?;
+    crate::sys::deep_buffers(&s);
+    Ok(s)
+}
+
 /// Client side: binds a private loopback socket for KCP to dial, and relays to `remote` with
 /// obfuscation. `local` is the loopback address KCP should connect to. The relay lives until this
 /// guard is dropped.
@@ -65,10 +77,10 @@ pub async fn client(remote: SocketAddr, token: &str) -> Res<ClientObfs> {
     } else {
         "0.0.0.0:0".parse()?
     };
-    let outer = Arc::new(UdpSocket::bind(bind).await?);
+    let outer = Arc::new(deep_socket(bind).await?);
     outer.connect(remote).await?;
     // socket that KCP will talk to, in the clear, on loopback
-    let inner = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let inner = Arc::new(deep_socket(LOOPBACK).await?);
     let local = inner.local_addr()?;
     // KCP's loopback source address, learned from its first packet; shared with the inbound task
     let kcp_addr: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
@@ -269,7 +281,7 @@ fn make_room(peers: &mut HashMap<SocketAddr, Peer>, gone: &mut Vec<SocketAddr>) 
 
 pub async fn server(port: u16, token: &str, kcp_local: SocketAddr) -> Res<ServerObfs> {
     let mask = Arc::new(Mask::new(token));
-    let public = Arc::new(UdpSocket::bind(format!("0.0.0.0:{}", port)).await?);
+    let public = Arc::new(deep_socket(format!("0.0.0.0:{}", port)).await?);
     // For each real client we open a private loopback socket toward the KCP listener, so KCP sees
     // distinct peers.
     let peers: Arc<Mutex<HashMap<SocketAddr, Peer>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -314,7 +326,7 @@ pub async fn server(port: u16, token: &str, kcp_local: SocketAddr) -> Res<Server
                     if !room {
                         continue;
                     }
-                    let sock = match UdpSocket::bind("127.0.0.1:0").await {
+                    let sock = match deep_socket(LOOPBACK).await {
                         Ok(s) => s,
                         Err(e) => {
                             eprintln!("kcp obfs: a loopback socket for a client: {}", e);

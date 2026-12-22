@@ -96,16 +96,40 @@ pub fn run_cmd(
     env: &[(&str, &str)],
     limit: std::time::Duration,
 ) -> Result<(bool, String), String> {
-    use std::io::Read;
+    run_cmd_in(prog, args, env, None, limit)
+}
+
+/// `run_cmd` with `input` written to the program's stdin
+pub fn run_cmd_in(
+    prog: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    input: Option<&str>,
+    limit: std::time::Duration,
+) -> Result<(bool, String), String> {
+    use std::io::{Read, Write};
     use std::process::Stdio;
     let mut child = std::process::Command::new(prog)
         .args(args)
         .envs(env.iter().copied())
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{}: {}", prog, e))?;
+    // on a thread of its own: a program that stops reading must not hold this one past the time limit
+    if let (Some(text), Some(mut w)) = (input.map(str::to_string), child.stdin.take()) {
+        let name = prog.to_string();
+        std::thread::spawn(move || {
+            if let Err(e) = w.write_all(text.as_bytes()) {
+                eprintln!("{}: writing its input: {}", name, e);
+            }
+        });
+    }
     let pipe = |r: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();

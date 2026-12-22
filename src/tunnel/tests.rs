@@ -662,6 +662,42 @@ async fn lane_check(transport: &str, base: u16) {
     x.stop().await;
 }
 
+/// 4.1: a UDP transport has no FIN: whichever end stops says goodbye on its links, so the other one drops them at once
+/// (it waited out twenty to thirty seconds of silence, and its users with it)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn either_end_of_a_udp_tunnel_says_goodbye() {
+    for (transport, base) in [("kcp", 23000), ("game", 23020), ("hq", 23040)] {
+        for (i, listener_first) in [true, false].into_iter().enumerate() {
+            let base = base + 10 * i as u16;
+            let (es, xs) = pair(transport, "reverse", base, "token-for-tests-0123456789");
+            let (entry, exit) = (Running::start(es), Running::start(xs));
+            assert!(
+                wait_links(&entry, 1).await && wait_links(&exit, 1).await,
+                "{}",
+                transport
+            );
+            let (goes, stays) = if listener_first {
+                (entry, exit)
+            } else {
+                (exit, entry)
+            };
+            goes.stop().await;
+            let t0 = std::time::Instant::now();
+            while stays.status().links > 0 && t0.elapsed() < Duration::from_secs(10) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "{}: the links of a stopped {} stayed {:?}",
+                transport,
+                if listener_first { "listener" } else { "dialer" },
+                t0.elapsed()
+            );
+            stays.stop().await;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn game_udp_takes_the_datagram_lane() {
     lane_check("game", 22800).await;

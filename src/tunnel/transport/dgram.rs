@@ -39,7 +39,10 @@ pub const MAX_FRAME: usize = MAX_WIRE - HEAD - TAG;
 const QUEUE: usize = 512;
 /// the second copy of a payload goes this long after the first (`Port::pair_twice`)
 const DUP_GAP: std::time::Duration = std::time::Duration::from_millis(20);
-const WINDOW: u64 = 128;
+/// how far behind the newest a payload may arrive (at thousands a second, a path that reorders by a few
+/// milliseconds is hundreds of payloads)
+const WINDOW: u64 = 2048;
+const WORDS: usize = WINDOW as usize / 64;
 
 pub fn looks_like(p: &[u8]) -> bool {
     p.len() > HEAD + TAG && p[..4] == MAGIC
@@ -188,33 +191,47 @@ pub fn derive(link_key: &[u8; 32]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Sliding replay window (the WireGuard way): the highest counter seen and a bitmap behind it
-#[derive(Default)]
+/// Sliding replay window (the WireGuard way): the highest counter seen and a ring of bits, one per counter
+/// of the last `WINDOW`; the words the top moves over are cleared as it moves
 struct Replay {
     top: u64,
-    bits: u128,
+    bits: [u64; WORDS],
     any: bool,
+}
+
+impl Default for Replay {
+    fn default() -> Replay {
+        Replay {
+            top: 0,
+            bits: [0; WORDS],
+            any: false,
+        }
+    }
 }
 
 impl Replay {
     fn check(&mut self, n: u64) -> bool {
+        let word = |n: u64| (n / 64) as usize % WORDS;
         if !self.any {
             self.any = true;
             self.top = n;
-            self.bits = 1;
-            return true;
         }
         if n > self.top {
-            let d = n - self.top;
-            self.bits = if d >= WINDOW { 1 } else { (self.bits << d) | 1 };
+            let steps = (n / 64 - self.top / 64).min(WORDS as u64);
+            for i in 0..steps {
+                self.bits[word(n - i * 64)] = 0;
+            }
             self.top = n;
-            return true;
-        }
-        let d = self.top - n;
-        if d >= WINDOW || self.bits & (1u128 << d) != 0 {
+        } else if self.top - n > WINDOW - 64 {
+            // (the last word of the ring is being reused by the top)
             return false;
         }
-        self.bits |= 1u128 << d;
+        let bit = 1u64 << (n % 64);
+        let w = &mut self.bits[word(n)];
+        if *w & bit != 0 {
+            return false;
+        }
+        *w |= bit;
         true
     }
 }
@@ -440,8 +457,31 @@ mod tests {
         assert!(r.check(12));
         assert!(r.check(11));
         assert!(!r.check(11));
-        assert!(r.check(300));
-        assert!(!r.check(300 - WINDOW));
-        assert!(r.check(300 - WINDOW + 1));
+        // far ahead: what is behind the window is refused, what is inside it is taken once
+        let top = 5 * WINDOW + 7;
+        assert!(r.check(top));
+        assert!(!r.check(top - WINDOW));
+        assert!(!r.check(12));
+        for back in [1, 63, 64, 65, 1000, WINDOW - 64] {
+            assert!(r.check(top - back), "{}", back);
+            assert!(!r.check(top - back), "{}", back);
+        }
+        // the same answers as a plain list of what was seen, over a stream that jumps and turns back
+        let mut r = Replay::default();
+        let mut seen = std::collections::HashSet::new();
+        let (mut top, mut x) = (0u64, 7u64);
+        for _ in 0..20_000 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let jump = (x >> 33) % 200;
+            let n = if (x >> 60) < 6 {
+                top + jump
+            } else {
+                top.saturating_sub(jump)
+            };
+            assert_eq!(r.check(n), seen.insert(n), "{} (top {})", n, top);
+            top = top.max(n);
+        }
     }
 }

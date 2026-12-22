@@ -49,6 +49,7 @@ impl MaskedSocket {
     /// Binds a UDP socket on `addr`. Must be called inside the tokio runtime.
     pub fn bind(addr: SocketAddr, mask: Mask) -> io::Result<Arc<MaskedSocket>> {
         let std_sock = std::net::UdpSocket::bind(addr)?;
+        crate::sys::deep_buffers(&std_sock);
         std_sock.set_nonblocking(true)?;
         let io = tokio::net::UdpSocket::from_std(std_sock)?;
         Ok(Arc::new(MaskedSocket { io, mask }))

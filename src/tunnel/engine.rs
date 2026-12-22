@@ -222,16 +222,31 @@ pub(crate) fn lane(len: usize, key: usize, udp: bool, split: bool) -> usize {
     }
 }
 
+/// The links that take traffic: the ones heard from a moment ago; when none was, every one still held to be alive
+/// (a short outage of the whole line)
+fn good_links(v: &[Arc<Session>]) -> Vec<&Arc<Session>> {
+    let alive = || v.iter().filter(|s| s.is_alive());
+    let fresh: Vec<&Arc<Session>> = alive()
+        .filter(|s| s.quiet_ms() < super::mux::QUIET_MS)
+        .collect();
+    if fresh.is_empty() {
+        alive().collect()
+    } else {
+        fresh
+    }
+}
+
 impl State {
     fn set_err(&self, e: impl ToString) {
         *self.error.lock().unwrap_or_else(|e| e.into_inner()) = e.to_string();
     }
     fn add(&self, s: Arc<Session>) {
         let mut v = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        // checked under the same lock `stop` drains under: either it is drained, or it is never kept
+        // checked under the same lock `stop` drains under: either it is drained, or it is never kept; the other
+        // end counts it as up already, so it hears that this one is going
         if self.stopped.load(Ordering::Acquire) {
             drop(v);
-            s.kill();
+            tokio::spawn(async move { s.bye().await });
             return;
         }
         v.push(s);
@@ -246,11 +261,11 @@ impl State {
     }
     fn pick(&self, key: usize) -> Option<Arc<Session>> {
         let v = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let alive: Vec<&Arc<Session>> = v.iter().filter(|s| s.is_alive()).collect();
-        if alive.is_empty() {
+        let good = good_links(&v);
+        if good.is_empty() {
             return None;
         }
-        Some(alive[key % alive.len()].clone())
+        Some(good[key % good.len()].clone())
     }
     /// `pick` with the UDP / TCP lanes (see `lane`)
     fn pick_lane(&self, key: usize, udp: bool) -> Option<Arc<Session>> {
@@ -262,11 +277,11 @@ impl State {
             recent(&self.last_udp)
         };
         let v = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let alive: Vec<&Arc<Session>> = v.iter().filter(|s| s.is_alive()).collect();
-        if alive.is_empty() {
+        let good = good_links(&v);
+        if good.is_empty() {
             return None;
         }
-        Some(alive[lane(alive.len(), key, udp, split)].clone())
+        Some(good[lane(good.len(), key, udp, split)].clone())
     }
     async fn wait_pick(&self, key: usize) -> Option<Arc<Session>> {
         for _ in 0..40 {
@@ -358,8 +373,34 @@ impl Running {
         Running { spec, state, tasks }
     }
 
+    /// Tells the other end on every link that this one goes away (`Session::bye`)
+    async fn bye(&self) {
+        let links: Vec<Arc<Session>> = self
+            .state
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|s| s.is_alive())
+            .cloned()
+            .collect();
+        let mut all = tokio::task::JoinSet::new();
+        for s in links {
+            all.spawn(async move { s.bye().await });
+        }
+        while let Some(r) = all.join_next().await {
+            if let Err(e) = r {
+                eprintln!("tunnel {}: saying goodbye: {}", self.spec.id, e);
+            }
+        }
+    }
+
     /// Stops the tunnel and waits until its tasks are gone (3.85: so a restart finds its ports free)
     pub async fn stop(self) {
+        // no new link from here on; then the goodbyes, while the listener is still there: the links of a KCP or
+        // fake TCP listener leave through its relay, and one that went first took their goodbyes with it
+        self.state.stopped.store(true, Ordering::Release);
+        self.bye().await;
         for t in &self.tasks {
             t.abort();
         }
@@ -369,7 +410,6 @@ impl Running {
                 .sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            self.state.stopped.store(true, Ordering::Release);
             for s in v.drain(..) {
                 s.kill();
             }
@@ -658,7 +698,10 @@ async fn user_udp(bind: String, port: u16, target: String, state: Arc<State>) {
     let addr = host_port(&bind, port);
     let sock = loop {
         match UdpSocket::bind(&addr).await {
-            Ok(s) => break Arc::new(s),
+            Ok(s) => {
+                crate::sys::deep_buffers(&s);
+                break Arc::new(s);
+            }
             Err(e) => {
                 state.set_err(format!("UDP port {} is busy: {}", port, e));
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -975,6 +1018,29 @@ impl Manager {
             );
             run.insert(s.id.clone(), Running::start(s));
         }
+    }
+
+    /// The program ends (a restart, an update): every link says so to its other end, which then makes a new one
+    /// at once instead of waiting out the silence. The kernel tunnels stay as they are.
+    pub async fn leave(&self) {
+        let gone: Vec<Running> = self.running.lock().await.drain().map(|(_, r)| r).collect();
+        let mut all = tokio::task::JoinSet::new();
+        for r in gone {
+            all.spawn(r.stop());
+        }
+        while let Some(r) = all.join_next().await {
+            if let Err(e) = r {
+                eprintln!("tunnels: stopping: {}", e);
+            }
+        }
+    }
+
+    /// Looks at the kernel tunnels again: an interface or a rule another program removed is put back, a failed
+    /// install or a name that did not resolve is tried again. Returns at once; the workers decide how often
+    /// they really look (every 15 to 20 s). The engine's own links need none of this: they reconnect themselves.
+    pub fn tend(&self) {
+        super::awg::tend();
+        super::kfwd::tend();
     }
 
     pub async fn statuses(&self) -> Vec<Status> {

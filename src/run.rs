@@ -2,6 +2,9 @@
 //! (a JSON array, or {"specs": [...]}); SIGHUP reads it again, SIGTERM / SIGINT stop.
 use crate::tunnel::engine::{Manager, Spec, TRANSPORTS};
 
+/// how often the kernel tunnels are looked at again
+const TEND_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// The specs in `path`, checked
 pub fn read(path: &str) -> Result<Vec<Spec>, String> {
     let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path, e))?;
@@ -59,9 +62,12 @@ pub async fn run(path: &str) -> Result<(), String> {
     let mut hup = signal(SignalKind::hangup()).map_err(|e| format!("SIGHUP: {}", e))?;
     let stop = crate::util::stop_signal();
     tokio::pin!(stop);
+    let mut tend = tokio::time::interval(TEND_EVERY);
+    tend.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = &mut stop => break,
+            _ = tend.tick() => mgr.tend(),
             _ = hup.recv() => match read(path) {
                 Ok(s) => {
                     eprintln!("kanki-tunnel run: {} read again ({} tunnel(s))", path, s.len());
@@ -71,6 +77,7 @@ pub async fn run(path: &str) -> Result<(), String> {
             },
         }
     }
+    mgr.leave().await;
     Ok(())
 }
 

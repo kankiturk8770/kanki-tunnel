@@ -45,4 +45,9 @@ Agents: `POST /v1/enroll` (join token, once) and `POST /v1/agent/sync`, signed w
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 sudo -E cargo test the_raw_socket_sees_only_its_port -- --ignored
 shellcheck install.sh
+# every transport for real, on a throwaway machine only (see the file's first lines)
+sudo KANKI_LIVE_TEST=1 PART=udp python3 scripts/tunnels_live.py target/release/kanki-tunnel
 ```
+
+A release on `main` waits for the live test: every transport between two servers made of network namespaces (delay, loss, a
+cut line, restarts, crashes), and once more with the last release on one end, since servers are updated one after the other.

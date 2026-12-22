@@ -443,8 +443,6 @@ impl AsyncWrite for FragIo {
     }
 }
 
-/// How many bytes at the start of a connection are sent in tiny pieces (covers the ClientHello,
-/// which is 250-600 bytes with common extensions). Random per connection, 260-620 bytes.
 /// A plausible, randomized certificate name for the throwaway self-signed certs: a fixed name
 /// (the old www.bing.com / www.cloudflare.com) is a static fingerprint a scanner can enumerate
 /// the whole internet for. Identity is proven by the token handshake inside the TLS, never by
@@ -469,6 +467,8 @@ pub(crate) fn random_cert_name() -> String {
     format!("{}.{}", host, d)
 }
 
+/// How many bytes at the start of a connection are sent in tiny pieces (covers the ClientHello,
+/// which is 250-600 bytes with common extensions). Random per connection, 260-620 bytes.
 pub(super) fn frag_bytes() -> usize {
     260 + (rand::random::<u32>() % 360) as usize
 }
@@ -742,6 +742,9 @@ async fn serve_tcp(
                     continue;
                 }
             };
+            // before the transport takes it: `h2` once missed this, and every small packet it carried waited
+            // for the other side's delayed ACK (20 ms and more of ping)
+            tune(&tcp);
             let Ok(permit) = sem.clone().try_acquire_owned() else {
                 // too many half-open connections: refuse this one
                 drop(tcp);
@@ -781,7 +784,6 @@ pub async fn accept_tcp(
     tcp: TcpStream,
     tls: Option<&tokio_rustls::TlsAcceptor>,
 ) -> Res<Raw> {
-    tune(&tcp);
     match transport {
         "wss" => {
             let acc = tls.ok_or("no TLS certificate")?;

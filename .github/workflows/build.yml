@@ -35,7 +35,19 @@ jobs:
         run: shellcheck install.sh
 
       - name: Format
-        run: cargo fmt --check
+        run: |
+          set -euo pipefail
+          cargo fmt
+          git diff > /tmp/fmt.patch
+          test ! -s /tmp/fmt.patch
+
+      # what `cargo fmt` would change, for whoever has no Rust at hand
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fmt
+          path: /tmp/fmt.patch
+          if-no-files-found: ignore
 
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
@@ -69,8 +81,13 @@ jobs:
             kanki-tunnel-linux-amd64.sha256
           retention-days: 3
 
+  # every transport for real between two servers, also with the release the servers run now on one end
+  live:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/live.yml
+
   publish:
-    needs: build
+    needs: [build, live]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:

@@ -1,6 +1,7 @@
 //! The controller: keeps the agents and tunnels (SQLite), answers API v1 over TLS and tells every agent
 //! what to run. It carries no traffic itself: stopping it leaves every running tunnel as it is.
 pub mod db;
+pub mod door;
 pub mod http;
 pub mod quality;
 pub mod service;
@@ -21,8 +22,6 @@ const DEFAULT_KEY: &str = "/var/lib/kanki-tunnel/controller/tls/key.pem";
 pub const MIN_API_KEY: usize = 32;
 /// how long in-flight requests may finish after a stop
 const DRAIN: Duration = Duration::from_secs(10);
-/// most connections served at once
-const MAX_CONNS: usize = 1024;
 /// a TLS handshake that takes longer is dropped
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
@@ -136,8 +135,8 @@ pub async fn run(cfg: Config) -> Result<(), String> {
     Ok(())
 }
 
-/// The accept loop: TLS, then HTTP/1.1 or HTTP/2, at most `MAX_CONNS` at once; on `stop` no new
-/// connection is taken and the open ones get `DRAIN` to finish
+/// The accept loop: TLS, then HTTP/1.1 or HTTP/2, with a limit on how many are open at once, in all and
+/// from one address (`door`); on `stop` no new connection is taken and the open ones get `DRAIN` to finish
 pub async fn serve<F>(
     listener: tokio::net::TcpListener,
     tls: tokio_rustls::TlsAcceptor,
@@ -151,7 +150,7 @@ pub async fn serve<F>(
     use hyper_util::service::TowerToHyperService;
     use tower::Service;
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
-    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNS));
+    let door = Arc::new(door::Door::default());
     tokio::pin!(stop);
     loop {
         let (tcp, peer) = tokio::select! {
@@ -166,11 +165,7 @@ pub async fn serve<F>(
                 }
             },
         };
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
-            eprintln!(
-                "controller: {} connections open, {} refused",
-                MAX_CONNS, peer
-            );
+        let Some(place) = door.enter(peer.ip()) else {
             continue;
         };
         let svc = match app.call(peer).await {
@@ -180,21 +175,21 @@ pub async fn serve<F>(
         let tls = tls.clone();
         let watcher = graceful.watcher();
         tokio::spawn(async move {
-            let _permit = permit;
             let stream = match tokio::time::timeout(HANDSHAKE, tls.accept(tcp)).await {
-                Ok(Ok(s)) => s,
-                Ok(Err(_)) | Err(_) => return,
+                Ok(Ok(s)) => door::Idle::new(s),
+                Ok(Err(_)) | Err(_) => {
+                    place.stranger("no TLS");
+                    return;
+                }
             };
             let builder = Builder::new(TokioExecutor::new());
             let conn = builder.serve_connection_with_upgrades(
                 TokioIo::new(stream),
                 TowerToHyperService::new(svc),
             );
+            // agents and the panel close their connections cleanly; what breaks the protocol here is a scanner
             if let Err(e) = watcher.watch(conn.into_owned()).await {
-                let m = e.to_string();
-                if !m.contains("connection closed") && !m.contains("reset") {
-                    eprintln!("controller: connection from {}: {}", peer, m);
-                }
+                place.stranger(&e.to_string());
             }
         });
     }

@@ -67,6 +67,12 @@ fn tcp_checksum(src: Ipv4Addr, dst: Ipv4Addr, tcp: &[u8]) -> u16 {
     checksum(&pseudo)
 }
 
+/// The options a SYN and its SYN-ACK carry, as a real stack writes them: MSS 1460, selective acknowledgements,
+/// window scale 7. The scale is what matters: a firewall that follows connections (conntrack, on every server with
+/// ufw) allows no more bytes under way than the window says, 64 KB without it, and calls every packet past that
+/// invalid and drops it: 5 Mbit/s at 100 ms. With it the window is 8 MB.
+const SYN_OPTIONS: [u8; 12] = [2, 4, 0x05, 0xB4, 4, 2, 1, 3, 3, 7, 1, 1];
+
 /// Builds one IPv4 + TCP packet. IP total length and checksum are filled by the kernel
 /// (IPPROTO_RAW implies IP_HDRINCL); the TCP checksum is ours.
 fn build_packet(
@@ -77,16 +83,34 @@ fn build_packet(
     flags: u8,
     payload: &[u8],
 ) -> Vec<u8> {
-    let mut tcp = Vec::with_capacity(20 + payload.len());
+    let options: &[u8] = if flags & FLAG_SYN != 0 {
+        &SYN_OPTIONS
+    } else {
+        &[]
+    };
+    build_with(src, dst, seq, ack, flags, options, payload)
+}
+
+fn build_with(
+    src: SocketAddrV4,
+    dst: SocketAddrV4,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    options: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut tcp = Vec::with_capacity(20 + options.len() + payload.len());
     tcp.extend_from_slice(&src.port().to_be_bytes());
     tcp.extend_from_slice(&dst.port().to_be_bytes());
     tcp.extend_from_slice(&seq.to_be_bytes());
     tcp.extend_from_slice(&ack.to_be_bytes());
-    tcp.push(5 << 4); // data offset: 5 x 32 bit
+    tcp.push((((20 + options.len()) / 4) as u8) << 4); // data offset, in 32-bit words
     tcp.push(flags);
     tcp.extend_from_slice(&65535u16.to_be_bytes()); // window
     tcp.extend_from_slice(&[0, 0]); // checksum (filled below)
     tcp.extend_from_slice(&[0, 0]); // urgent
+    tcp.extend_from_slice(options);
     tcp.extend_from_slice(payload);
     let sum = tcp_checksum(*src.ip(), *dst.ip(), &tcp);
     tcp[16..18].copy_from_slice(&sum.to_be_bytes());
@@ -103,6 +127,12 @@ fn build_packet(
     ip.extend_from_slice(&dst.ip().octets());
     ip.extend_from_slice(&tcp);
     ip
+}
+
+/// Whether this TCP packet (one `parse_packet` took) has no options
+fn no_options(b: &[u8]) -> bool {
+    let ihl = (b[0] & 0x0f) as usize * 4;
+    b.get(ihl + 12).is_some_and(|x| x >> 4 == 5)
 }
 
 /// (src, dst, seq, ack, flags, payload)
@@ -217,6 +247,8 @@ fn raw_pair(port: u16) -> std::io::Result<Raw> {
     }
     let recv_fd = unsafe { OwnedFd::from_raw_fd(recv_fd) };
     attach_port_filter(recv_fd.as_raw_fd(), port)?;
+    crate::sys::deep_buffers(&send_fd);
+    crate::sys::deep_buffers(&recv_fd);
     let one: libc::c_int = 1;
     // SAFETY: send_fd is an open socket and `one` outlives the call
     if unsafe {
@@ -409,24 +441,8 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 static PURGE: std::sync::Once = std::sync::Once::new();
-/// set once this process added a rule
-static ADDED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// On SIGTERM (systemd stop, update): remove this process's own rules, since `Drop` does not run.
-pub fn remove_own_rules() {
-    if !ADDED_ANY.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    let Some(listing) = output_rules() else {
-        return;
-    };
-    let me = std::process::id();
-    for rule in stale_rules(&listing, |p| p != me) {
-        delete_rule(&rule);
-    }
-}
-
-/// Removes the rules of earlier processes: SIGTERM or a crash skips `Drop`, and the random client
+/// Removes the rules of earlier processes: a crash skips `Drop`, and the random client
 /// ports would pile up over restarts and updates. Runs once per process, before our first rule.
 fn purge_stale() {
     let Some(listing) = output_rules() else {
@@ -457,10 +473,7 @@ impl RstGuard {
         // always our own copy, even when an equal rule is there (the same tunnel being restarted):
         // each guard deletes exactly one, so an old guard can never take the new one's rule
         let added = match iptables("-I", &rule) {
-            Ok(()) => {
-                ADDED_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
-                true
-            }
+            Ok(()) => true,
             Err(e) => {
                 eprintln!("faketcp: cannot add the iptables rule that hides our RSTs on port {} ({}); the link still works, but the RSTs are visible. It needs root, or CAP_NET_ADMIN and CAP_NET_RAW", port, e);
                 false
@@ -567,6 +580,7 @@ pub async fn client(remote: SocketAddr, token: &str) -> Res<FtClient> {
         )
     })?);
     let me = SocketAddrV4::new(my_ip, my_port);
+    crate::sys::loose_windows();
     // the rule goes in before the SYN: otherwise our kernel answers the SYN-ACK with a RST
     let rst = RstGuard::add_async(my_port).await?;
     // fake three-way handshake
@@ -621,7 +635,7 @@ pub async fn client(remote: SocketAddr, token: &str) -> Res<FtClient> {
         );
     };
 
-    let inner = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let inner = Arc::new(super::obfs::deep_socket(super::obfs::LOOPBACK).await?);
     let local = inner.local_addr()?;
     let kcp_addr: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
     let state = Arc::new(conn);
@@ -811,9 +825,19 @@ async fn ft_pump(
 
 /// The SYN-ACK from `srv` answering a SYN from `cli` with sequence number `seq`; `iss` is our
 /// first sequence number. Nothing is kept: the client's first data segment brings `iss + 1` back
-/// in its ack field.
-fn syn_ack(srv: SocketAddrV4, cli: SocketAddrV4, seq: u32, iss: u32) -> Vec<u8> {
-    build_packet(srv, cli, iss, seq.wrapping_add(1), FLAG_SYN | FLAG_ACK, &[])
+/// in its ack field. `bare`: the SYN had no options (a client before 4.1): the answer has none either, as a real
+/// stack never answers with one it was not offered, and the firewall of that client threw the segments away.
+fn syn_ack(srv: SocketAddrV4, cli: SocketAddrV4, seq: u32, iss: u32, bare: bool) -> Vec<u8> {
+    let options: &[u8] = if bare { &[] } else { &SYN_OPTIONS };
+    build_with(
+        srv,
+        cli,
+        iss,
+        seq.wrapping_add(1),
+        FLAG_SYN | FLAG_ACK,
+        options,
+        &[],
+    )
 }
 
 /// Listens for fake-TCP clients on TCP port `port` and relays them to the KCP listener at
@@ -826,6 +850,7 @@ pub async fn server(port: u16, token: &str, kcp_local: SocketAddr) -> Res<Server
         )
     })?);
     let mask = Arc::new(Mask::new(token));
+    crate::sys::loose_windows();
     let rst = RstGuard::add_async(port).await?;
     let peers: Arc<Mutex<HashMap<SocketAddrV4, FtPeer>>> = Arc::new(Mutex::new(HashMap::new()));
     let ports: Ports = Arc::new(Mutex::new(HashMap::new()));
@@ -853,10 +878,8 @@ pub async fn server(port: u16, token: &str, kcp_local: SocketAddr) -> Res<Server
             // a new fake connection: answer it without keeping anything, so spoofed SYNs cost
             // nothing; the client becomes a peer with its first segment that unmasks
             if flags & FLAG_SYN != 0 && flags & FLAG_ACK == 0 {
-                if let Err(e) = raw1
-                    .send(src, &syn_ack(dst, src, seq, rand::random()))
-                    .await
-                {
+                let answer = syn_ack(dst, src, seq, rand::random(), no_options(&buf[..n]));
+                if let Err(e) = raw1.send(src, &answer).await {
                     eprintln!("faketcp: answering a SYN: {}", e);
                 }
                 continue;
@@ -889,7 +912,7 @@ pub async fn server(port: u16, token: &str, kcp_local: SocketAddr) -> Res<Server
                     if peers1.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_PEERS {
                         continue;
                     }
-                    let sock = match UdpSocket::bind("127.0.0.1:0").await {
+                    let sock = match super::obfs::deep_socket(super::obfs::LOOPBACK).await {
                         Ok(s) => s,
                         Err(e) => {
                             eprintln!("faketcp: a loopback socket for a client: {}", e);
@@ -948,6 +971,8 @@ pub async fn server(port: u16, token: &str, kcp_local: SocketAddr) -> Res<Server
     let reaper = tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(15)).await;
+            // a firewall switched on after the tunnel started
+            crate::sys::loose_windows();
             let mut gone = vec![];
             {
                 let mut g = peers2.lock().unwrap_or_else(|e| e.into_inner());
@@ -1127,7 +1152,7 @@ mod tests {
     #[test]
     fn syn_ack_is_built_from_the_syn_alone() {
         let (srv, cli) = (addr("10.0.0.2:443"), addr("10.0.0.1:20001"));
-        let pkt = syn_ack(srv, cli, u32::MAX, 1000);
+        let pkt = syn_ack(srv, cli, u32::MAX, 1000, false);
         let (src, dst, seq, ack, flags, pl) = parse_packet(&pkt).unwrap();
         assert_eq!((src, dst), (srv, cli));
         assert_eq!(seq, 1000);
@@ -1135,6 +1160,23 @@ mod tests {
         assert_eq!(ack, 0);
         assert_eq!(flags, FLAG_SYN | FLAG_ACK);
         assert!(pl.is_empty());
+    }
+
+    /// 4.1: a server not updated yet sends a SYN without options: offered none, the answer carries none (with them its
+    /// downloads fell from 65 to 1 Mbit/s until it was updated)
+    #[test]
+    fn a_syn_without_options_is_answered_without_them() {
+        let (srv, cli) = (addr("10.0.0.2:443"), addr("10.0.0.1:20001"));
+        let new = build_packet(cli, srv, 5, 0, FLAG_SYN, &[]);
+        let old = build_with(cli, srv, 5, 0, FLAG_SYN, &[], &[]);
+        assert!(!no_options(&new) && no_options(&old));
+        let answer = |syn: &[u8]| syn_ack(srv, cli, 5, 9, no_options(syn));
+        assert!(answer(&new)[40..] == SYN_OPTIONS && answer(&old).len() == 40);
+        for p in [answer(&new), answer(&old)] {
+            let (_, _, seq, ack, flags, pl) = parse_packet(&p).unwrap();
+            assert_eq!((seq, ack, flags), (9, 6, FLAG_SYN | FLAG_ACK));
+            assert!(pl.is_empty() && tcp_checksum(*srv.ip(), *cli.ip(), &p[20..]) == 0);
+        }
     }
 
     #[test]
