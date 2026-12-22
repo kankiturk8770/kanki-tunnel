@@ -1,5 +1,7 @@
 # STATE
 
+## 4.1.1 — the one minute of a restart (100 % loss) no longer makes a tunnel «bad» for ten minutes (`quality::without_a_cut`).
+
 ## 4.1.0 — tunnels that heal and do not stall
 - `scripts/tunnels_live.py` + `.github/workflows/live.yml`: every transport for real between two servers made of network namespaces (60 ms, loss, a cut line, restarts, crashes, a controller that is away, strangers, nine idle tunnels) and, part `mixed`, with the last release on one end. The release waits for it.
 - Links: `HELLO` (which run of the other end this is) and `BYE` (it stops). Whichever end stops says goodbye, so the other drops its links at once: a restart of a UDP tunnel took 20–37 s, now a few. An end that does not know the two frames ignores them.

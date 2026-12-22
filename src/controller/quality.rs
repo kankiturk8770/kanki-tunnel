@@ -94,7 +94,12 @@ impl Quality {
             while v.front().map(|x| t - x.at > KEEP).unwrap_or(false) {
                 v.pop_front();
             }
-            if let Some(a) = agg(v.make_contiguous(), t, WINDOW, MIN_SAMPLES) {
+            if let Some(a) = agg(
+                &without_a_cut(v.make_contiguous(), t),
+                t,
+                WINDOW,
+                MIN_SAMPLES,
+            ) {
                 let was = self.bad.get(id).copied().unwrap_or(false);
                 self.bad.insert(id.clone(), judge(was, &a));
             }
@@ -116,6 +121,18 @@ impl Quality {
             "bad": w.and(self.bad.get(id).copied()),
         })
     }
+}
+
+/// The window's samples without its one minute that had no answer at all. A restart or an update of one end is a cut,
+/// already told as the tunnel being down; as 10 % of loss in the mean it made a good path «bad» for ten minutes. Two
+/// such minutes are the path's own.
+fn without_a_cut(v: &[Sample], t: i64) -> Vec<Sample> {
+    let near = |s: &Sample| t - s.at <= WINDOW;
+    let cuts = v.iter().filter(|s| near(s) && s.loss >= 100.0).count();
+    v.iter()
+        .filter(|s| near(s) && (cuts != 1 || s.loss < 100.0))
+        .copied()
+        .collect()
 }
 
 /// The samples of the last `secs` seconds, averaged (None below `min` samples)
@@ -193,6 +210,34 @@ mod tests {
         // a tunnel that is gone is forgotten
         qu.take(&[], t0 + 800);
         assert_eq!(qu.view("t1", t0 + 800)["window"], Value::Null);
+    }
+
+    /// 4.1.1: every update of a server opened a «bad tunnel» alarm: the one minute of its restart counted as loss
+    #[test]
+    fn one_cut_is_not_a_bad_path_and_two_are() {
+        let mut qu = Quality::default();
+        let t0 = 2_000_000;
+        let mut at = 0;
+        let mut take = |qu: &mut Quality, loss: f64| {
+            at += 1;
+            qu.take(&[("t1".into(), q(at, loss, 1.0))], t0 + at * 60);
+            qu.view("t1", t0 + at * 60)
+        };
+        for _ in 0..6 {
+            take(&mut qu, 0.0);
+        }
+        let v = take(&mut qu, 100.0);
+        // the numbers say what was measured; the verdict does not fall for it
+        assert_eq!(v["bad"], json!(false));
+        assert_eq!(v["window"]["loss"], json!(14.3));
+        assert_eq!(take(&mut qu, 0.0)["bad"], json!(false));
+        assert_eq!(take(&mut qu, 100.0)["bad"], json!(true));
+        // steady loss is judged as before, also beside a cut
+        let mut qu = Quality::default();
+        for _ in 0..5 {
+            take(&mut qu, 5.0);
+        }
+        assert_eq!(take(&mut qu, 100.0)["bad"], json!(true));
     }
 
     #[test]
