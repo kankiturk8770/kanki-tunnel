@@ -12,7 +12,6 @@ usage: sudo KANKI_LIVE_TEST=1 [PART=stream|udp|kernel|whole|mixed] [ONLY=text] [
 """
 from __future__ import annotations
 
-import functools
 import hashlib
 import json
 import math
@@ -45,6 +44,10 @@ DELAY_MS = 30
 SMALL, QUIC_PACKET, WG_PACKET = 160, 1350, 1452
 SIZES = (SMALL, QUIC_PACKET, WG_PACKET)
 LOSS = 3
+# how much each of the two downloads beside the UDP has under way: together one and a half times what the line holds, so
+# it is always full. With windows of their own choice they put 95 to 230 ms of queue in front of the tunnels of the
+# kernel, which carry the users' TCP as it is, and that was the measure of the day and not of the tunnel
+WINDOW = 1_000_000
 BLOCK = hashlib.sha256(b"kanki").digest() * 2048
 
 passed: list[str] = []
@@ -231,7 +234,10 @@ def mix_job(host: str, tcp: int, udp: int, count: int, downloads: int) -> dict[s
     def load() -> None:
         while not stop.is_set():
             try:
-                with socket.create_connection((host, tcp), timeout=10) as c:
+                with socket.socket() as c:
+                    c.settimeout(10)
+                    c.setsockopt(socket.IPPROTO_TCP, socket.TCP_WINDOW_CLAMP, WINDOW)
+                    c.connect((host, tcp))
                     c.settimeout(5)
                     c.sendall(b"G" + struct.pack(">I", 1 << 30))
                     while not stop.is_set():
@@ -265,9 +271,9 @@ def mix_job(host: str, tcp: int, udp: int, count: int, downloads: int) -> dict[s
     return {"udp": udps, "mbit": mbit}
 
 
-def helper(args: list[Any], timeout: int = 180, where: str = US) -> dict[str, Any]:
-    """One of the jobs above, as the user (or straight from another end of the network)"""
-    out = ns(where, [sys.executable, "-I", str(Path(__file__).resolve()), "--job", json.dumps(args)], timeout)
+def helper(args: list[Any], timeout: int = 180) -> dict[str, Any]:
+    """One of the jobs above as the user"""
+    out = ns(US, [sys.executable, "-I", str(Path(__file__).resolve()), "--job", json.dumps(args)], timeout)
     r: dict[str, Any] = json.loads(out.strip().splitlines()[-1])
     return r
 
@@ -446,8 +452,6 @@ CASES: list[tuple[str, dict[str, Any]]] = [
 REPAIRED = ("tcp", "wss", "h2", "game")
 # what carries UDP inside TCP: a lost segment holds everything behind it
 ORDERED = ("tcp", "wss", "h2")
-# what carries the packets of the users' own TCP as they are
-KERNEL = ("awg", "nat", "gre")
 
 
 def pieces(name: str, size: int) -> int:
@@ -475,25 +479,6 @@ def expected_loss(name: str, size: int, loss: float) -> float:
         two = p * (1 - (1 - p) ** 5)
         return (1 - (1 - p) ** n) / 7 + 1 - (1 - two) ** n
     return 0.01 if name.startswith(REPAIRED) else 1 - (1 - p) ** n
-
-
-@functools.cache
-def busy_limit(name: str) -> float:
-    """The slowest one in a hundred while others download may take this long (ms). A tunnel of the kernel has the
-    users' own TCP on the line, which fills the queue in front of it with or without a tunnel: it may add a little to
-    what the bare line has (the same window lasts longer when each packet carries less)"""
-    if name.startswith(ORDERED):
-        return 700
-    return max(200, 1.15 * bare_line()) if name.startswith(KERNEL) else 200
-
-
-@functools.cache
-def bare_line() -> float:
-    line(0)
-    b = helper(["mix", EX_NET, TCP_PORT, UDP_PORT, 600, 2], where=IR)
-    slow = max(g["p99"] for g in b["udp"].values())
-    print(f"  the line itself, without a tunnel: {json.dumps(b)}", flush=True)
-    return float(slow)
 
 
 def udp_checks(what: str, name: str, got: dict[str, Any], count: int, loss: float, p99: float) -> None:
@@ -543,6 +528,9 @@ def both_ends(got: dict[str, Any]) -> str:
 def one_case(name: str, spec: dict[str, Any], deep: bool) -> None:
     print(f"\n== {name}", flush=True)
     line(0)
+    # the user's machine remembers the MTU of the AmneziaWG tunnel before this one, and would cut its packets itself
+    for n in (US, IR, EX):
+        ns(n, ["ip", "route", "flush", "cache"])
     row: dict[str, Any] = {"name": name}
     rows.append(row)
     code, t = api.call("POST", "/v1/tunnels", {"name": name[:60], "entry": "ir", "exit": "ex", **spec})
@@ -581,10 +569,10 @@ def one_case(name: str, spec: dict[str, Any], deep: bool) -> None:
         check(f"{name}: small packets", g["loss"] <= 1 and g["ping"] is not None and g["ping"] <= 2 * DELAY_MS + 8, json.dumps(g))
         check(f"{name}: WireGuard-sized packets", w["loss"] <= 2 and w["ping"] is not None and w["ping"] <= 2 * DELAY_MS + 8, json.dumps(w))
         # a game and a VPN while others download
-        ordered, limit = name.startswith(ORDERED), busy_limit(name)
+        ordered = name.startswith(ORDERED)
         b = helper(["mix", IR_USER, 6001, 6002, 600, 2])
         row.update(busy=both_ends(b["udp"]), busy_mbit=b["mbit"])
-        udp_checks("during a download", name, b["udp"], 600, 0, limit)
+        udp_checks("during a download", name, b["udp"], 600, 0, 700 if ordered else 200)
         # a bad line
         line(LOSS)
         time.sleep(1)
@@ -596,7 +584,7 @@ def one_case(name: str, spec: dict[str, Any], deep: bool) -> None:
         if not ordered:
             b = helper(["mix", IR_USER, 6001, 6002, 600, 2])
             row.update(lossy_busy=both_ends(b["udp"]))
-            udp_checks("over that line during a download", name, b["udp"], 600, LOSS, limit)
+            udp_checks("over that line during a download", name, b["udp"], 600, LOSS, 200)
         line(0)
     if ok and deep:
         # each end restarts, the controller is away, the line is cut
