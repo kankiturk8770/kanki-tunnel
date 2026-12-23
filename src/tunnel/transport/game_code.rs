@@ -19,7 +19,9 @@ const FEC_PARITY: u8 = 0xF4;
 const STAT: u8 = 0xF5;
 /// Game-FEC Pro: a payload without FEC
 const PLAIN: u8 = 0xF6;
-const STAT_EVERY: Duration = Duration::from_millis(500);
+/// Several of these pass between the first loss and the repairs for it (it is counted, reported, answered): at 500 ms
+/// a game on a line that had just gone bad played 2 s without any
+const STAT_EVERY: Duration = Duration::from_millis(200);
 /// Game-FEC Pro, by the loss the other end saw: (data, parity) of a group. Under 1 % nothing, 1-5 %
 /// 10:1, 5-10 % 8:1, 10-15 % 5:1, 15-30 % 4:2, past 30 % the circuit breaker's 4:4 (repairs never more
 /// than the data: twice the bytes at most)
@@ -27,8 +29,8 @@ pub(super) const SHAPES: [(usize, usize); 6] = [(10, 0), (10, 1), (8, 1), (5, 1)
 const LEVEL_AT: [u32; 5] = [10, 50, 100, 150, 300];
 /// the shape before the first report: light, so a new link is protected but cheap
 pub(super) const START: usize = 1;
-/// reports in a row that want less before the repairs go down a step (up at once)
-const CALM: u8 = 6;
+/// reports in a row that want less before the repairs go down a step (up at once): 3 s
+const CALM: u8 = 15;
 
 fn level_for(loss_permille: u32) -> usize {
     LEVEL_AT.iter().take_while(|x| loss_permille >= **x).count()
@@ -37,8 +39,8 @@ fn level_for(loss_permille: u32) -> usize {
 /// Payloads of the other end between two of its reports, at least: fewer say nothing yet
 const ENOUGH: u32 = 20;
 /// Reports in a row with fewer than that: the line is quiet, and the loss it had is no longer known. From then on
-/// each report takes a quarter off (30 % is under 1 % in 6 s)
-const QUIET_REPORTS: u32 = 4;
+/// each report takes a tenth off (30 % is under 1 % in 6 s)
+const QUIET_REPORTS: u32 = 10;
 
 /// The other end's payloads as we count them, from one of its reports to the next
 #[derive(Clone, Copy)]
@@ -99,7 +101,7 @@ impl Adapt {
             m.waited += 1;
             if m.waited > QUIET_REPORTS {
                 let old = self.in_loss.load(Ordering::Relaxed);
-                self.in_loss.store(old * 3 / 4, Ordering::Relaxed);
+                self.in_loss.store(old * 9 / 10, Ordering::Relaxed);
             }
             return;
         }
@@ -350,20 +352,29 @@ impl Out {
         p.extend_from_slice(&(inl.min(1000) as u16).to_be_bytes());
         send_masked(sock, to, mask, &p).await;
         let want = level_for(outl);
-        if want > self.level {
-            self.level = want;
-            self.calm = 0;
-        } else if want < self.level {
-            self.calm += 1;
-            if self.calm >= CALM {
-                self.level -= 1;
-                self.calm = 0;
-            }
-        } else {
-            self.calm = 0;
+        if want >= self.level {
+            return self.take(want, sock, to, mask, dup).await;
         }
-        a.level.store(self.level as u32, Ordering::Relaxed);
-        let (d, pp) = SHAPES[self.level];
+        self.calm += 1;
+        if self.calm >= CALM {
+            self.take(self.level - 1, sock, to, mask, dup).await;
+        }
+    }
+    /// Game-FEC Pro: from now on the repairs of `level`
+    async fn take(
+        &mut self,
+        level: usize,
+        sock: &UdpSocket,
+        to: Option<SocketAddr>,
+        mask: &Mask,
+        dup: bool,
+    ) {
+        self.level = level;
+        self.calm = 0;
+        if let Some(a) = &self.pro {
+            a.level.store(level as u32, Ordering::Relaxed);
+        }
+        let (d, pp) = SHAPES[level];
         if let Some(c) = self.enc.as_mut().filter(|c| c.game.shape() != (d, pp)) {
             self.data = d;
             let mut jobs = vec![];
@@ -443,6 +454,11 @@ impl Out {
         dup: bool,
         kind: Kind,
     ) {
+        // what the other end loses is answered with its next packet, not with our next report
+        let want = self.pro.as_ref().map_or(0, |a| level_for(a.losses().1));
+        if want > self.level {
+            self.take(want, sock, to, mask, dup).await;
+        }
         let now = Instant::now();
         let Some(c) = &mut self.enc else {
             return self.send(sock, to, mask, pkt.to_vec(), dup, now).await;
@@ -817,8 +833,8 @@ mod tests {
         // a slow game: enough every other report, so it keeps what it knows
         let slow = reports(&a, &mut sent, &[(10, 6), (10, 6), (10, 6), (10, 6)]);
         assert!(slow.iter().all(|l| *l >= 300), "{slow:?}");
-        // nothing but a ping now and then
-        let quiet = reports(&a, &mut sent, &[(0, 0); 20]);
+        // nothing but a ping now and then, for 10 s
+        let quiet = reports(&a, &mut sent, &[(0, 0); 50]);
         assert!(quiet.windows(2).all(|w| w[1] <= w[0]));
         assert!(quiet.last().is_some_and(|l| *l < 10), "{quiet:?}");
     }
@@ -877,6 +893,74 @@ mod tests {
         );
     }
 
+    /// How long a line that goes bad (every tenth payload of ours lost, from right after one of our reports) has no
+    /// repairs. Both ends as they are, 10 ms at a time; the other end's reports go `behind` ours
+    async fn unprotected(behind: Duration) -> Duration {
+        let step = Duration::from_millis(10);
+        let socks = [
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        ];
+        let addrs = [0, 1].map(|i: usize| socks[i].local_addr().unwrap());
+        let mask = Mask::new("token-for-tests-0123456789");
+        let ads = [Arc::new(Adapt::default()), Arc::new(Adapt::default())];
+        let mut ends =
+            [0, 1].map(|i: usize| Out::with(GameOpts::parse("auto", false), Some(ads[i].clone())));
+        ends[1].next_stat += behind;
+        let mut b = vec![0u8; 2048];
+        let mut sent = 0u32;
+        let mut bad: Option<Instant> = None;
+        for _ in 0..2000 {
+            tokio::time::advance(step).await;
+            for i in 0..3 {
+                ends[0]
+                    .push_as(
+                        &socks[0],
+                        Some(addrs[1]),
+                        &mask,
+                        &packet(i),
+                        false,
+                        Kind::Game,
+                    )
+                    .await;
+            }
+            for i in [0, 1] {
+                ends[i]
+                    .flush_if_due(&socks[i], Some(addrs[1 - i]), &mask, false)
+                    .await;
+                while let Ok(n) = socks[1 - i].try_recv(&mut b) {
+                    sent += (i == 0) as u32;
+                    if i == 0 && bad.is_some() && sent.is_multiple_of(10) {
+                        continue;
+                    }
+                    let (s, e) = mask.open(&mut b[..n]).unwrap();
+                    decode_any(None, Some(&ads[1 - i]), &b[s..e]);
+                }
+            }
+            match bad {
+                Some(since) if ends[0].level > 0 => return since.elapsed(),
+                // clean for so long that there are no repairs, and our report just left
+                None if ends[0].level == 0
+                    && ends[0].next_stat > Instant::now() + STAT_EVERY - step =>
+                {
+                    bad = Some(Instant::now());
+                }
+                _ => {}
+            }
+        }
+        panic!("no repairs");
+    }
+
+    /// 4.3: a line that goes bad has its repairs within a second (it took two, and until then a game lost what the
+    /// line lost), however the reports of the two ends fall
+    #[tokio::test(start_paused = true)]
+    async fn a_line_gone_bad_gets_its_repairs_within_a_second() {
+        for behind in [0, 50, 100, 190] {
+            let took = unprotected(Duration::from_millis(behind)).await;
+            assert!(took <= Duration::from_secs(1), "{behind}: {took:?}");
+        }
+    }
+
     /// Game-FEC Pro on the wire: the stream goes plain, the game is coded; a clean line sends no
     /// repairs, a bad one sends some but never more than the data (a lone game packet: one repair)
     #[tokio::test(start_paused = true)]
@@ -896,16 +980,12 @@ mod tests {
             .await;
         let n = rx.recv(&mut b).await.unwrap();
         assert_eq!(got(&mut b, n), [&[PLAIN][..], b"stream-bytes"].concat());
-        // the other end says it loses 40 %: the next report takes the breaker's shape at once
+        // the other end says it loses 40 %: the very next packet has the breaker's shape
         ad.on_stat(0, 400);
-        out.next_stat = Instant::now();
-        out.flush_due(&tx, Some(to), &mask, false).await;
-        let n = rx.recv(&mut b).await.unwrap();
-        assert_eq!(got(&mut b, n)[0], STAT);
-        assert_eq!(out.enc.as_ref().unwrap().game.shape(), (4, 4));
         // a lone game packet: the data shard, and after the group closes one repair only (capped)
         out.push_as(&tx, Some(to), &mask, &packet(3), false, Kind::Game)
             .await;
+        assert_eq!(out.enc.as_ref().unwrap().game.shape(), (4, 4));
         let n = rx.recv(&mut b).await.unwrap();
         assert_eq!(got(&mut b, n)[0], FEC_DATA);
         let kinds = listen(
