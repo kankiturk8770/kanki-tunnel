@@ -9,6 +9,8 @@
 //! * then `CONNECT :protocol=websocket` requests, one per tunnel link. **Several links share one
 //!   TCP connection** (HTTP/2 multiplexing): the first link makes the connection, the next ones
 //!   just open another stream. At most `STREAMS_PER_CONN` links per connection, then a new one.
+//!   The links of UDP and those of TCP (`links.rs`) never share one: a TCP connection is one ordered
+//!   stream, and one lost packet of a download would hold every game packet behind it.
 //!
 //! Inside each HTTP/2 stream runs a normal WebSocket (binary messages), and inside the WebSocket
 //! the usual token handshake and encrypted, padded records. A client or a scanner that asks the
@@ -46,6 +48,9 @@ const STREAMS_PER_CONN: usize = 4;
 /// HTTP/2 windows, the values Chrome announces
 const STREAM_WINDOW: u32 = 6_291_456;
 const CONN_WINDOW: u32 = 15_728_640;
+/// What a stream may have waiting for its connection (h2 keeps 400 KB): everything the link sends later, also a ping,
+/// waits behind it
+const SEND_BUFFER: usize = 128 * 1024;
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 
 // ------------------------------------------------------------------ one HTTP/2 stream as a byte stream
@@ -239,6 +244,7 @@ pub(super) async fn serve_h2(
     b.initial_window_size(STREAM_WINDOW);
     b.initial_connection_window_size(CONN_WINDOW);
     b.max_concurrent_streams(32);
+    b.max_send_buffer_size(SEND_BUFFER);
     b.max_header_list_size(64 * 1024);
     let mut conn =
         match tokio::time::timeout(Duration::from_secs(10), b.handshake::<_, Bytes>(io)).await {
@@ -407,6 +413,12 @@ struct Pool {
     conns: Vec<PooledConn>,
 }
 
+/// The connections a link may share: those to the same server under the same names, of links of its own kind
+fn pool_key(remote: &str, sni: &str, host: &str, udp: bool) -> String {
+    let kind = if udp { "udp" } else { "tcp" };
+    format!("{}|{}|{}|{}", remote, sni, host, kind)
+}
+
 fn pools() -> &'static Mutex<HashMap<String, Pool>> {
     static P: OnceLock<Mutex<HashMap<String, Pool>>> = OnceLock::new();
     P.get_or_init(|| Mutex::new(HashMap::new()))
@@ -508,6 +520,7 @@ async fn h2_connect(io: BoxIo) -> Res<Connected> {
     b.max_header_list_size(262_144);
     b.header_table_size(65_536);
     b.enable_push(false);
+    b.max_send_buffer_size(SEND_BUFFER);
     let (send, mut conn) =
         tokio::time::timeout(Duration::from_secs(10), b.handshake::<_, Bytes>(io))
             .await
@@ -565,9 +578,16 @@ async fn h2_connect(io: BoxIo) -> Res<Connected> {
 /// Dials `remote` and returns a WebSocket link: over a shared HTTP/2 connection when the server
 /// supports it, else over HTTP/1.1.
 ///
-/// `sni` = TLS name, `host` = the authority / Host of the request, `path` = request path.
-pub async fn dial(remote: &str, sni: &str, host: &str, path: &str, frag: bool) -> Res<Raw> {
-    let key = format!("{}|{}|{}", remote, sni, host);
+/// `sni` = TLS name, `host` = the authority / Host of the request, `path` = request path, `udp` = a link for UDP.
+pub async fn dial(
+    remote: &str,
+    sni: &str,
+    host: &str,
+    path: &str,
+    frag: bool,
+    udp: bool,
+) -> Res<Raw> {
+    let key = pool_key(remote, sni, host, udp);
     prune();
     // a remote that has no WebSocket over HTTP/2 goes straight to HTTP/1.1 (re-checked every 10 minutes)
     let skip_h2 = {
@@ -880,6 +900,38 @@ mod tests {
         );
         assert_eq!(authority("2001:db8::1"), "[2001:db8::1]");
         assert_eq!(authority("cdn.example.com"), "cdn.example.com");
+    }
+
+    /// 4.3: the links for UDP and those for TCP have TCP connections of their own (all of them shared one, and a lost
+    /// packet of a download held the games); links of one kind still share
+    #[tokio::test]
+    async fn udp_and_tcp_links_never_share_a_connection() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let remote = l.local_addr().expect("addr").to_string();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(Raw, String)>(8);
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        let acc = Arc::new(acceptor("", "").expect("acceptor"));
+        let server = tokio::spawn(async move {
+            let sem = Arc::new(tokio::sync::Semaphore::new(8));
+            loop {
+                let (tcp, _) = l.accept().await.expect("accept");
+                count.fetch_add(1, Ordering::Relaxed);
+                let permit = sem.clone().try_acquire_owned().expect("slot");
+                tokio::spawn(serve_conn(tcp, acc.clone(), "p".into(), tx.clone(), permit));
+            }
+        });
+        let mut links = vec![];
+        for (slot, connections) in [(0u32, 1), (1, 2), (2, 2), (3, 2)] {
+            let udp = super::super::links::for_udp(slot);
+            let raw = dial(&remote, "example.com", "example.com", "/", false, udp).await;
+            links.push(raw.expect("link"));
+            links.push(rx.recv().await.expect("the server's end").0);
+            assert_eq!(accepted.load(Ordering::Relaxed), connections, "link {slot}");
+        }
+        server.abort();
     }
 
     /// A plain GET gets the decoy page, not a link.

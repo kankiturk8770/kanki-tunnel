@@ -6,7 +6,7 @@
 //! `measure` uses them to find the real ping, TCP download / upload speed and UDP loss / ping of
 //! that transport. The panel then ranks the transports.
 
-use super::mux::{now_ms, Session, Shared};
+use super::mux::{Session, Shared};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -214,7 +214,7 @@ impl Drop for EchoRun {
         }
         self.shared
             .udp_back
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.flow);
     }
@@ -244,9 +244,9 @@ async fn udp_echo(
     let b_addr = b.local_addr().map_err(|e| e.to_string())?;
     shared
         .udp_back
-        .lock()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(flow, (a.clone(), b_addr, now_ms()));
+        .insert(flow, (a.clone(), b_addr));
     let base = Instant::now();
     let ms = move || base.elapsed().as_millis() as u64;
     let mut run = EchoRun {
@@ -262,7 +262,8 @@ async fn udp_echo(
                 p.extend_from_slice(&i.to_be_bytes());
                 p.extend_from_slice(&ms().to_be_bytes());
                 p.resize(64, 0);
-                s.send_udp(flow, ECHO, &p).await;
+                // (one that does not go is a lost packet, and is counted as one)
+                s.try_send_udp(flow, ECHO, &p);
                 tokio::time::sleep(gap).await;
             }
         })
@@ -406,9 +407,9 @@ mod tests {
         let addr = sock.local_addr().expect("addr");
         shared
             .udp_back
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(7, (sock, addr, now_ms()));
+            .insert(7, (sock, addr));
         let sender = tokio::spawn(std::future::pending::<()>());
         let run = EchoRun {
             shared: shared.clone(),
@@ -429,7 +430,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(shared
             .udp_back
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner())
             .is_empty());
         assert!(h.is_finished());

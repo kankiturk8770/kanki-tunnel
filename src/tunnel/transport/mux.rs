@@ -4,11 +4,14 @@
 //! flow-control window, so a slow user never blocks the others. UDP packets carry their target,
 //! so the exit needs no extra setup message. PING/PONG measure the round trip and find dead links.
 
+use super::dgram;
+use super::exit_udp::{Flows, Owner};
 use super::link::{Rx, Tx};
+use super::outbox::{outbox, Outbox, Queues};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -22,8 +25,8 @@ const RST: u8 = 5;
 const UDP: u8 = 6;
 const PING: u8 = 8;
 const PONG: u8 = 9;
-/// "I have the datagram lane" (`dgram.rs`): the entry says it, the exit answers it; an end that
-/// does not know the frame ignores it and the link stays stream-only
+/// "I have the datagram lane" (`dgram.rs`), in the version of the first byte (none before 4.3): the entry says it,
+/// the exit answers it; an end that does not know the frame ignores it and the link stays stream-only
 const DGOK: u8 = 10;
 /// "this end is going away" (a restart, a changed tunnel): the other end drops the link at once and makes a new
 /// one. A UDP transport has nothing else that says so, and its users waited out the silence (`DEAD_UDP_MS`)
@@ -32,6 +35,10 @@ const BYE: u8 = 11;
 /// than an older link's belongs to a newer run (a crash or a reboot without a BYE): the older links are dead.
 /// An end from before 4.1 knows neither frame and ignores both.
 const HELLO: u8 = 12;
+/// "this is my link number n" (u32 BE), from the side that dials, right behind its HELLO. A link of the same run with
+/// the same number is the one this one replaces: it is dropped at once, where it took traffic to nowhere until its
+/// silence was noticed. An end from before 4.3 ignores it.
+const SLOT: u8 = 13;
 /// how often a link asks the other end for a sign of life
 const PING_EVERY: Duration = Duration::from_secs(4);
 /// a link that heard nothing for this long gets no new traffic while another one is fresh
@@ -40,6 +47,11 @@ pub const QUIET_MS: u64 = 10_000;
 /// made again in a moment
 const DEAD_TCP_MS: u64 = 30_000;
 const DEAD_UDP_MS: u64 = 20_000;
+/// One frame that the link did not take for this long: the link is stuck. Longer than a line's short outage or a few
+/// lost packets in a row (5 s of that ended every stream of a healthy link)
+const STALL_MS: u64 = 15_000;
+/// how often a sender that waits for room looks whether the link is stuck
+const STALL_LOOK: Duration = Duration::from_secs(2);
 /// how long a link stays open after its BYE, so the frame leaves (and is sent again if it was lost)
 const BYE_LINGER: Duration = Duration::from_millis(250);
 /// bytes one stream may have in flight before the other side says it has written them
@@ -70,8 +82,6 @@ const MAX_SLOTS: usize = 4096;
 /// Bytes a stream may have waiting to be written to its socket: the window and one frame of slack. A peer that
 /// sends past the window it was given is cut off (the queue had no bound)
 const MAX_QUEUED: usize = WINDOW + 2 * CHUNK;
-/// Packets waiting for one exit UDP flow's socket
-const FLOW_QUEUE: usize = 256;
 
 fn frame(t: u8, id: u32, payload: &[u8]) -> Vec<u8> {
     let mut f = Vec::with_capacity(5 + payload.len());
@@ -81,8 +91,25 @@ fn frame(t: u8, id: u32, payload: &[u8]) -> Vec<u8> {
     f
 }
 
-/// (the listening socket, the user's address, last use in ms)
-pub type UdpBack = (Arc<UdpSocket>, SocketAddr, u64);
+/// A UDP packet of flow `id` as a frame: the target (empty on the way back) and the data. None: a target longer than
+/// 255 bytes (its length is one byte) or a frame bigger than one record
+pub(super) fn udp_frame(id: u32, target: &str, data: &[u8]) -> Option<Vec<u8>> {
+    let len = 5 + 1 + target.len() + data.len();
+    let target_len = u8::try_from(target.len()).ok()?;
+    if len > super::link::MAX_RECORD {
+        return None;
+    }
+    let mut f = Vec::with_capacity(len);
+    f.push(UDP);
+    f.extend_from_slice(&id.to_be_bytes());
+    f.push(target_len);
+    f.extend_from_slice(target.as_bytes());
+    f.extend_from_slice(data);
+    Some(f)
+}
+
+/// (the listening socket, the user's address)
+pub type UdpBack = (Arc<UdpSocket>, SocketAddr);
 
 /// The random name of one run of a tunnel's end
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,45 +121,102 @@ impl Default for Run {
     }
 }
 
-/// Counters shared by every link of one tunnel side.
+/// What every link of one tunnel side shares.
 #[derive(Default)]
 pub struct Shared {
     /// which run of this end it is (`HELLO`)
     pub run: Run,
-    /// every link of this side, for dropping the ones an earlier run of the other end left behind
-    links: Mutex<Vec<std::sync::Weak<Session>>>,
+    /// every link of this side, for dropping the ones the other end left behind
+    links: Mutex<Vec<Weak<Session>>>,
+    /// counts the links: a later one has a higher number (`Session::born`)
+    born: AtomicU64,
     pub rx_bytes: AtomicU64,
     pub tx_bytes: AtomicU64,
     pub streams: AtomicU64,
-    /// entry: UDP flow id -> (the listening socket, the user's address)
-    pub udp_back: Mutex<HashMap<u32, UdpBack>>,
+    /// entry: UDP flow id -> (the listening socket, the user's address). Written when a flow begins or ends, read
+    /// for every reply
+    pub udp_back: RwLock<HashMap<u32, UdpBack>>,
+    /// exit: the sockets that talk to the targets
+    pub udp_out: Flows,
     /// exit: the only "host:port" targets the entry may ask for (empty = none: a smart-test tunnel forwards
     /// nothing, it only reaches the test services inside the exit)
     pub allowed: Mutex<HashSet<String>>,
 }
 
 impl Shared {
-    /// The other end of `s` is in its run `peer`: links to an earlier run of it lead nowhere
+    fn add(&self, s: &Arc<Session>) {
+        let mut l = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        l.retain(|w| w.strong_count() > 0);
+        l.push(Arc::downgrade(s));
+    }
+
+    /// The links in use
+    fn alive(&self) -> Vec<Arc<Session>> {
+        let l = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        l.iter()
+            .filter_map(|w| w.upgrade())
+            .filter(|s| s.is_alive())
+            .collect()
+    }
+
+    /// The other end of `s` is in its run `peer`: links to an earlier run of it lead nowhere, and the UDP flows of
+    /// that run are over (this one counts its own from 1)
     fn hello(&self, s: &Arc<Session>, peer: Run) {
-        *s.peer.lock().unwrap_or_else(|e| e.into_inner()) = Some(peer);
-        let links: Vec<Arc<Session>> = {
-            let mut l = self.links.lock().unwrap_or_else(|e| e.into_inner());
-            l.retain(|w| w.upgrade().is_some_and(|x| x.is_alive()));
-            l.iter().filter_map(|w| w.upgrade()).collect()
-        };
-        for o in links {
-            let old = o
-                .peer
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some_and(|p| p != peer);
-            if old {
+        if s.peer.set(peer).is_err() {
+            return;
+        }
+        let mut newest = true;
+        for o in self.alive() {
+            if o.peer.get().is_some_and(|p| *p != peer) {
+                if o.born < s.born {
+                    o.kill();
+                } else {
+                    newest = false;
+                }
+            }
+        }
+        if newest {
+            self.udp_out.keep_only(Owner::Run(peer.0));
+        }
+    }
+
+    /// The other end calls `s` its link number `n`: an earlier one of that number is a link it has given up
+    fn slot(&self, s: &Arc<Session>, n: u32) {
+        if n >= super::engine::MAX_LINKS || s.slot.set(n).is_err() {
+            return;
+        }
+        let Some(run) = s.peer.get() else { return };
+        for o in self.alive() {
+            if o.born == s.born || o.slot.get() != Some(&n) || o.peer.get() != Some(run) {
+                continue;
+            }
+            // (a frame that was late: `s` itself may be the older one)
+            if o.born < s.born {
                 o.kill();
+            } else {
+                s.kill();
             }
         }
     }
 
-    fn may_dial(&self, target: &str) -> bool {
+    /// A link to `owner`, the one that was heard last
+    pub(super) fn link_to(&self, owner: Owner) -> Option<Arc<Session>> {
+        self.alive()
+            .into_iter()
+            .filter(|s| s.owner() == owner)
+            .min_by_key(|s| s.quiet_ms())
+    }
+
+    /// The tunnel stops: its UDP flows end
+    pub fn end(&self) {
+        self.udp_back
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.udp_out.clear();
+    }
+
+    pub(super) fn may_dial(&self, target: &str) -> bool {
         let a = self.allowed.lock().unwrap_or_else(|e| e.into_inner());
         a.contains(target)
     }
@@ -146,7 +230,7 @@ struct Slot {
 }
 
 pub struct Session {
-    out: mpsc::Sender<Vec<u8>>,
+    out: Queues,
     slots: Mutex<HashMap<u32, Slot>>,
     next_id: AtomicU32,
     entry: bool,
@@ -155,17 +239,23 @@ pub struct Session {
     last_rx: AtomicU64,
     alive: AtomicBool,
     dead_tx: watch::Sender<bool>,
-    /// when the writer last put a frame on the link (ms)
-    last_tx: AtomicU64,
+    /// when the writer began the frame it is writing (ms; 0 = it waits for one)
+    writing: AtomicU64,
+    /// this end gave the link up: the other one is told, when the link still takes a frame
+    farewell: AtomicBool,
     /// silence after which the link is given up (ms)
     dead_ms: u64,
     /// the other end's run, once it said it
-    peer: Mutex<Option<Run>>,
-    /// exit: UDP flow id -> socket that talks to the target
-    udp_out: Mutex<HashMap<u32, ExitFlow>>,
+    peer: OnceLock<Run>,
+    /// its place among this side's links in time (`Shared::born`)
+    born: u64,
+    /// which of the tunnel's links this is, as the side that dials counts them (`SLOT`)
+    slot: OnceLock<u32>,
+    /// ... and, when that side is too old to say it, the free number this one gave it
+    place: AtomicU32,
     pub since: u64,
-    /// the `game` transport's datagram lane (`dgram.rs`), when this link has one
-    lane: Mutex<Option<Arc<super::dgram::Lane>>>,
+    /// the datagram lane of a UDP transport (`dgram.rs`), when this link has one
+    lane: Option<Arc<dgram::Lane>>,
 }
 
 /// What a new stream gets: its inbox, its window and its count of bytes in flight
@@ -176,94 +266,104 @@ type NewSlot = (
 );
 
 impl Session {
-    /// Starts the reader, writer and keepalive tasks of a link and returns the session; with the
-    /// `game` transport's datagram lane (`dgram.rs`) when it has one. The lane is in place before
-    /// the reader runs, so the other end's `DGOK` can never arrive too early. The entry offers it;
-    /// UDP uses it once the exit answered (an old exit never does, and nothing changes for it).
+    /// Starts the reader, writer and keepalive tasks of a link and returns the session; with the datagram lane
+    /// (`dgram.rs`) when its transport has one. The lane is in place before the reader runs, so the other end's
+    /// `DGOK` can never arrive too early. The entry offers it; UDP uses it once the exit answered (an old exit
+    /// never does, and nothing changes for it). `slot` = the link's number, on the side that dialed it.
     pub fn start_with(
         tx: Tx,
         rx: Rx,
         entry: bool,
         shared: Arc<Shared>,
-        lane: Option<super::dgram::Lane>,
+        lane: Option<dgram::Lane>,
+        slot: Option<u32>,
     ) -> Arc<Session> {
-        let lane = lane.map(Arc::new);
-        let inbox = lane.as_ref().and_then(|l| l.port().take_inbox());
-        let lane = if inbox.is_some() { lane } else { None };
-        let (out, out_rx) = mpsc::channel::<Vec<u8>>(1024);
+        let lane = lane.and_then(|l| l.port().take_inbox().map(|inbox| (Arc::new(l), inbox)));
+        let (out, waiting) = outbox();
         let (dead_tx, _) = watch::channel(false);
         let s = Arc::new(Session {
             out,
             slots: Mutex::new(HashMap::new()),
             next_id: AtomicU32::new(1),
             entry,
-            shared,
             rtt_ms: AtomicU64::new(0),
             last_rx: AtomicU64::new(now_ms()),
             alive: AtomicBool::new(true),
             dead_tx,
-            last_tx: AtomicU64::new(now_ms()),
+            writing: AtomicU64::new(0),
+            farewell: AtomicBool::new(false),
             dead_ms: if lane.is_some() {
                 DEAD_UDP_MS
             } else {
                 DEAD_TCP_MS
             },
-            peer: Mutex::new(None),
-            udp_out: Mutex::new(HashMap::new()),
+            peer: OnceLock::new(),
+            born: shared.born.fetch_add(1, Ordering::Relaxed),
+            slot: slot.map(OnceLock::from).unwrap_or_default(),
+            place: AtomicU32::new(0),
             since: wall_ms(),
-            lane: Mutex::new(lane.clone()),
+            lane: lane.as_ref().map(|(l, _)| l.clone()),
+            shared,
         });
-        s.shared
-            .links
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Arc::downgrade(&s));
-        // the first frame of the link: the queue is empty, so it always has room
-        if !s.control(frame(HELLO, 0, &s.shared.run.0)) {
-            eprintln!("tunnel link: the hello could not be queued");
+        s.shared.add(&s);
+        // the first frames of the link: the queue is empty, so it always has room
+        let mut first = vec![frame(HELLO, 0, &s.shared.run.0)];
+        first.extend(slot.map(|n| frame(SLOT, 0, &n.to_be_bytes())));
+        if entry && s.lane.is_some() {
+            first.push(frame(DGOK, 0, &[dgram::VERSION]));
         }
-        tokio::spawn(writer(s.clone(), tx, out_rx));
+        for f in first {
+            if !s.control(f) {
+                eprintln!("tunnel link: its first frames could not be queued");
+            }
+        }
+        tokio::spawn(writer(s.clone(), tx, waiting));
         tokio::spawn(reader(s.clone(), rx));
         tokio::spawn(keepalive(s.clone()));
-        if let (Some(l), Some(inbox)) = (lane, inbox) {
+        if let Some((l, inbox)) = lane {
             tokio::spawn(lane_reader(s.clone(), l, inbox));
-            if entry && !s.control(frame(DGOK, 0, &[])) {
-                eprintln!("tunnel link: the datagram lane offer could not be queued");
-            }
         }
         s
     }
 
-    /// An echo of the smart test: the lane when there is one, else the queue if it has room (never waits)
-    fn echo(&self, f: Vec<u8>) {
-        let lane = self.lane.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if lane.is_some_and(|l| l.send(&f)) {
-            return;
-        }
-        self.control(f);
-    }
-
     /// Whether UDP goes on the datagram lane right now
     pub fn lane_on(&self) -> bool {
-        self.lane
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|l| l.on.load(Ordering::Relaxed))
-            .unwrap_or(false)
+        self.lane.as_ref().is_some_and(|l| l.is_on())
     }
 
-    /// A UDP frame: on the datagram lane when there is one (never waits behind the stream), else
-    /// (or when it is too big for one datagram) on the stream
-    async fn send_udp_frame(&self, f: Vec<u8>) -> bool {
-        let lane = self.lane.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(l) = lane {
-            // (last_tx is the stream writer's: the watchdog in `send` must still see a stuck stream)
-            if l.send(&f) {
-                return true;
-            }
+    /// The number of this link in its tunnel: the same one when it is made again
+    pub fn number(&self) -> u32 {
+        self.slot
+            .get()
+            .copied()
+            .unwrap_or_else(|| self.place.load(Ordering::Relaxed))
+    }
+
+    /// The number of a link whose other end does not say one
+    pub fn set_place(&self, n: u32) {
+        self.place.store(n, Ordering::Relaxed);
+    }
+
+    /// Whose UDP flow numbers come on this link
+    pub(super) fn owner(&self) -> Owner {
+        match self.peer.get() {
+            Some(run) => Owner::Run(run.0),
+            None => Owner::Link(self.born),
         }
-        self.send(f).await
+    }
+
+    /// A UDP frame, sent or lost, but never waited for (4.3: it waited for room, and whoever read the packets of
+    /// every user of a port stood still with it): on the datagram lane when there is one, else, or when it is too
+    /// big for the lane, on the stream ahead of the TCP bytes. True: it is on its way.
+    pub(super) fn try_send_udp_frame(&self, f: Vec<u8>) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
+        match self.lane.as_ref().map(|l| l.send(&f)) {
+            Some(dgram::Sent::Queued) => true,
+            Some(dgram::Sent::Dropped) => false,
+            Some(dgram::Sent::NotForLane) | None => self.out.udp.try_send(f).is_ok(),
+        }
     }
 
     pub fn is_alive(&self) -> bool {
@@ -272,13 +372,25 @@ impl Session {
 
     /// How long nothing came from the other end (ms)
     pub fn quiet_ms(&self) -> u64 {
-        now_ms().saturating_sub(self.last_rx.load(Ordering::Relaxed))
+        self.quiet_at(now_ms())
+    }
+
+    /// The same at the time `now` (`now_ms`)
+    pub fn quiet_at(&self, now: u64) -> u64 {
+        now.saturating_sub(self.last_rx.load(Ordering::Relaxed))
+    }
+
+    /// Whether the frame being written has been on its way for too long
+    fn stuck_at(&self, now: u64) -> bool {
+        let since = self.writing.load(Ordering::Relaxed);
+        since != 0 && now.saturating_sub(since) > STALL_MS
     }
 
     /// Tells the other end that this one goes away, and closes the link once that left. Waits for a place in the
     /// queue no longer than the link would stay open anyway.
     pub async fn bye(&self) {
-        let sent = tokio::time::timeout(BYE_LINGER, self.out.send(frame(BYE, 0, &[]))).await;
+        let bye = self.out.control.send(frame(BYE, 0, &[]));
+        let sent = tokio::time::timeout(BYE_LINGER, bye).await;
         if !matches!(sent, Ok(Ok(()))) {
             // a link that takes nothing any more: the other end finds out by the silence
             self.kill();
@@ -312,46 +424,47 @@ impl Session {
             for (_, s) in slots.drain() {
                 s.credit.close();
             }
-            self.udp_out
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
+            drop(slots);
+            // (the flows of a run go on over its other links)
+            if let o @ Owner::Link(_) = self.owner() {
+                self.shared.udp_out.close_of(o);
+            }
         }
     }
 
-    /// 3.85: a small answer of the reader (PONG, DGOK, an echo): queued at once or not at all. The reader never
+    /// The link does not work any more as this end sees it. The other one may still hear it: it is told, so it does
+    /// not send its users into a link nobody reads until it notices the silence itself.
+    fn give_up(&self) {
+        // (without an agreed lane there is nothing to put it on; the writer says it on the stream when it can)
+        if let Some(l) = &self.lane {
+            l.send(&frame(BYE, 0, &[]));
+        }
+        self.farewell.store(true, Ordering::Relaxed);
+        self.kill();
+    }
+
+    /// A small answer of the reader (PONG, DGOK): queued at once or not at all. The reader never
     /// waits for room (a full queue stopped it, and with it the WIN frames that would have emptied the queue)
     fn control(&self, f: Vec<u8>) -> bool {
-        self.is_alive() && self.out.try_send(f).is_ok()
+        self.is_alive() && self.out.control.try_send(f).is_ok()
     }
 
-    async fn send(&self, f: Vec<u8>) -> bool {
-        if !self.is_alive() {
-            return false;
-        }
-        // a stuck writer (dead socket that has not errored yet) fills the bounded queue and
-        // every sender would wait forever; instead of wedging until the watchdog fires, treat a
-        // writer that wrote nothing for 5 s as a dead link and kill it so the tunnel reconnects
-        // at once. A sender that only waits its turn behind a busy (but moving) writer keeps
-        // waiting.
-        loop {
-            match tokio::time::timeout(Duration::from_secs(5), self.out.reserve()).await {
-                Ok(Ok(permit)) => {
-                    permit.send(f);
+    /// Queues a frame, waiting for room. False: the link is gone. A stuck writer (a dead connection that has not
+    /// failed yet) keeps the queue full and every sender waiting: the first one to notice gives the link up, so the
+    /// tunnel makes a new one. A sender that only waits its turn behind a busy (but moving) writer goes on waiting.
+    async fn send(&self, queue: &mpsc::Sender<Vec<u8>>, f: Vec<u8>) -> bool {
+        while self.is_alive() {
+            match tokio::time::timeout(STALL_LOOK, queue.reserve()).await {
+                Ok(Ok(place)) => {
+                    place.send(f);
                     return true;
                 }
                 Ok(Err(_)) => return false,
-                Err(_) => {
-                    if !self.is_alive() {
-                        return false;
-                    }
-                    if now_ms().saturating_sub(self.last_tx.load(Ordering::Relaxed)) > 5_000 {
-                        self.kill();
-                        return false;
-                    }
-                }
+                Err(_) if self.stuck_at(now_ms()) => self.give_up(),
+                Err(_) => {}
             }
         }
+        false
     }
 
     /// A new stream `id`; None when the id is taken or the link carries `MAX_SLOTS` streams already
@@ -391,29 +504,24 @@ impl Session {
         let Some((rx, credit, queued)) = self.add_slot(id) else {
             return;
         };
-        if !self.send(frame(OPEN, id, target.as_bytes())).await {
+        let open = frame(OPEN, id, target.as_bytes());
+        if !self.send(&self.out.control, open).await {
             self.remove(id);
             return;
         }
         pipe(self.clone(), id, user, rx, credit, queued).await;
     }
 
-    /// entry: one UDP packet of flow `id` to `target`
-    /// 3.85: a target longer than 255 bytes (its length is one byte) or a frame bigger than one record is not sent:
-    /// the packet is lost, the link stays (it wrapped the length and broke every frame after it)
-    pub async fn send_udp(&self, id: u32, target: &str, data: &[u8]) -> bool {
-        let t = target.as_bytes();
-        if t.len() > 255 || 5 + 1 + t.len() + data.len() > super::link::MAX_RECORD {
-            return true;
+    /// entry: one UDP packet of flow `id` to `target`. Never waits; false when it is lost (`try_send_udp_frame`, or
+    /// a packet no frame can carry: the link stays)
+    pub fn try_send_udp(&self, id: u32, target: &str, data: &[u8]) -> bool {
+        let sent = udp_frame(id, target, data).is_some_and(|f| self.try_send_udp_frame(f));
+        if sent {
+            self.shared
+                .tx_bytes
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
         }
-        let mut p = Vec::with_capacity(1 + t.len() + data.len());
-        p.push(t.len() as u8);
-        p.extend_from_slice(t);
-        p.extend_from_slice(data);
-        self.shared
-            .tx_bytes
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
-        self.send_udp_frame(frame(UDP, id, &p)).await
+        sent
     }
 
     /// Data for stream `id`. False when the peer sent past its window: that stream is reset
@@ -489,25 +597,39 @@ async fn died(dead: &mut watch::Receiver<bool>) {
 /// How long a dead link may take to close its socket gracefully
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
-async fn writer(s: Arc<Session>, mut tx: Tx, mut out_rx: mpsc::Receiver<Vec<u8>>) {
+async fn writer(s: Arc<Session>, mut tx: Tx, mut waiting: Outbox) {
     let mut dead = s.dead_tx.subscribe();
+    // whether the connection still takes a whole record: not after an error, and not after a write that was cut
+    let mut usable = true;
     loop {
-        tokio::select! {
-            f = out_rx.recv() => {
-                let Some(f) = f else { break };
-                if tx.send(&f).await.is_err() {
-                    break;
-                }
-                s.last_tx.store(now_ms(), Ordering::Relaxed);
-                if f.first() == Some(&BYE) {
-                    tokio::time::sleep(BYE_LINGER).await;
-                    break;
-                }
-            }
+        let f = tokio::select! {
+            biased;
             _ = died(&mut dead) => break,
+            f = waiting.next() => f,
+        };
+        let Some(f) = f else { break };
+        s.writing.store(now_ms(), Ordering::Relaxed);
+        // (a link that is given up in the middle of a write that goes nowhere does not wait for its end)
+        usable = tokio::select! {
+            r = tx.send(&f) => r.is_ok(),
+            _ = died(&mut dead) => false,
+        };
+        s.writing.store(0, Ordering::Relaxed);
+        if !usable {
+            break;
+        }
+        if f.first() == Some(&BYE) {
+            tokio::time::sleep(BYE_LINGER).await;
+            break;
         }
     }
     s.kill();
+    if usable && s.farewell.load(Ordering::Relaxed) {
+        let bye = frame(BYE, 0, &[]);
+        if let Ok(Ok(())) = tokio::time::timeout(BYE_LINGER, tx.send(&bye)).await {
+            tokio::time::sleep(BYE_LINGER).await;
+        }
+    }
     // a peer that stopped reading must not keep a dead link's socket open: the close is bounded
     if tokio::time::timeout(CLOSE_TIMEOUT, tx.close())
         .await
@@ -529,17 +651,13 @@ async fn reader(s: Arc<Session>, mut rx: Rx) {
             break;
         }
         s.last_rx.store(now_ms(), Ordering::Relaxed);
-        handle(&s, &f).await;
+        handle(&s, &f);
     }
     s.kill();
 }
 
-/// The datagram lane's reader: only UDP frames come this way (and the lane must be agreed)
-async fn lane_reader(
-    s: Arc<Session>,
-    lane: Arc<super::dgram::Lane>,
-    mut inbox: mpsc::Receiver<Vec<u8>>,
-) {
+/// The datagram lane's reader: only UDP frames come this way, and the BYE of an end whose stream is stuck
+async fn lane_reader(s: Arc<Session>, lane: Arc<dgram::Lane>, mut inbox: mpsc::Receiver<Vec<u8>>) {
     let mut dead = s.dead_tx.subscribe();
     loop {
         let w = tokio::select! {
@@ -548,16 +666,16 @@ async fn lane_reader(
         };
         let Some(w) = w else { break };
         let Some(f) = lane.open(&w) else { continue };
-        if f.len() < 5 || f[0] != UDP {
+        if f.len() < 5 || !matches!(f[0], UDP | BYE) {
             continue;
         }
         s.last_rx.store(now_ms(), Ordering::Relaxed);
-        handle(&s, &f).await;
+        handle(&s, &f);
     }
 }
 
 /// One frame from the other end (stream or datagram lane)
-async fn handle(s: &Arc<Session>, f: &[u8]) {
+fn handle(s: &Arc<Session>, f: &[u8]) {
     let t = f[0];
     let id = u32::from_be_bytes([f[1], f[2], f[3], f[4]]);
     let p = &f[5..];
@@ -612,46 +730,45 @@ async fn handle(s: &Arc<Session>, f: &[u8]) {
                 let back = s
                     .shared
                     .udp_back
-                    .lock()
+                    .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&id)
-                    .map(|(sock, addr, _)| (sock.clone(), *addr));
-                // a socket that cannot take it now: a lost packet, as UDP is
+                    .cloned();
+                // a socket that cannot take it now, an ICMP error of an earlier packet: a lost packet, as UDP is.
+                // The flow stays: it is only entered once, when it begins
                 if let Some((sock, addr)) = back {
                     if let Err(e) = sock.try_send_to(data, addr) {
-                        if e.kind() != std::io::ErrorKind::WouldBlock {
-                            s.shared
-                                .udp_back
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&id);
+                        if !dgram::transient(&e) {
+                            static FAULT: crate::sys::Seldom = crate::sys::Seldom::new();
+                            FAULT.say(|| format!("tunnel: a UDP reply to a user: {}", e));
                         }
                     }
                 }
             } else {
-                let target = String::from_utf8_lossy(&p[1..1 + tl]).to_string();
+                let target = String::from_utf8_lossy(&p[1..1 + tl]);
                 if target == super::probe::ECHO {
                     // smart-tunnel test: echo straight back through the tunnel (the same lane a
-                    // game packet would take)
+                    // game packet would take, and lost like one when that is full)
                     s.shared
                         .rx_bytes
                         .fetch_add(data.len() as u64, Ordering::Relaxed);
-                    s.echo(frame(UDP, id, p));
+                    s.try_send_udp_frame(f.to_vec());
                 } else {
-                    exit_udp(s, id, &target, data);
+                    s.shared
+                        .rx_bytes
+                        .fetch_add(data.len() as u64, Ordering::Relaxed);
+                    s.shared.udp_out.hand(s, id, &target, data);
                 }
             }
         }
         // the other end has the datagram lane too: use it (the exit answers once)
         DGOK => {
-            let lane = s.lane.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Some(l) = lane {
-                if !l.on.swap(true, Ordering::Relaxed)
-                    && !s.entry
-                    && !s.control(frame(DGOK, 0, &[]))
-                {
-                    eprintln!("tunnel link: the datagram lane answer could not be queued");
-                }
+            let version = p.first().copied().unwrap_or(0);
+            if s.lane.as_ref().is_some_and(|l| l.agree(version))
+                && !s.entry
+                && !s.control(frame(DGOK, 0, &[dgram::VERSION]))
+            {
+                eprintln!("tunnel link: the datagram lane answer could not be queued");
             }
         }
         BYE => s.kill(),
@@ -660,7 +777,10 @@ async fn handle(s: &Arc<Session>, f: &[u8]) {
             run.copy_from_slice(p);
             s.shared.hello(s, Run(run));
         }
-        // a full queue: no PONG this time (the next PING is answered; a lost one only skips a sample)
+        SLOT if p.len() == 4 => s
+            .shared
+            .slot(s, u32::from_be_bytes([p[0], p[1], p[2], p[3]])),
+        // (a full queue: no PONG this time; the next PING is answered, a lost one only skips a sample)
         PING => {
             s.control(frame(PONG, 0, p));
         }
@@ -683,12 +803,14 @@ async fn keepalive(s: Arc<Session>) {
         if !s.is_alive() {
             return;
         }
-        if s.quiet_ms() > s.dead_ms {
-            // nothing came back for that long: the path is stalled, give the link up so a new one is made
-            s.kill();
+        let now = now_ms();
+        if s.quiet_at(now) > s.dead_ms || s.stuck_at(now) {
+            // nothing came back, or nothing left, for that long: the path is stalled, a new link is made
+            s.give_up();
             return;
         }
-        if !s.send(frame(PING, 0, &now_ms().to_be_bytes())).await {
+        let ping = frame(PING, 0, &now.to_be_bytes());
+        if !s.send(&s.out.control, ping).await {
             return;
         }
     }
@@ -729,169 +851,8 @@ async fn exit_open(
         None => {
             s.remove(id);
             // the link is going anyway when this cannot be sent
-            s.send(frame(RST, id, &[])).await;
+            s.send(&s.out.control, frame(RST, id, &[])).await;
         }
-    }
-}
-
-/// Most UDP out-sockets the exit keeps at once; past this, the idlest flows are evicted (like
-/// the entry does) instead of letting a flood exhaust file descriptors
-const MAX_EXIT_UDP: usize = 8192;
-/// an exit flow socket is closed after this long without traffic (no reply ever / replied)
-const EXIT_UDP_IDLE_NEW: u64 = 30_000;
-const EXIT_UDP_IDLE: u64 = 180_000;
-
-/// exit: one UDP flow: the packets waiting for its socket, when it was last used (ms) and its task
-struct ExitFlow {
-    tx: mpsc::Sender<Vec<u8>>,
-    /// which opening of flow `id` this is (an evicted id may be opened again)
-    gen: u64,
-    last: u64,
-    task: tokio::task::AbortHandle,
-}
-
-/// The keys of the oldest eighth of `entries` (by last use), so a full flow table is evicted in
-/// a batch: one pass over the table per n/8 new flows instead of one per new flow.
-pub(super) fn oldest_eighth<K: Copy>(entries: impl Iterator<Item = (K, u64)>) -> Vec<K> {
-    let mut v: Vec<(K, u64)> = entries.collect();
-    let n = (v.len() / 8).max(1).min(v.len());
-    if n < v.len() {
-        v.select_nth_unstable_by_key(n, |e| e.1);
-    }
-    v.truncate(n);
-    v.into_iter().map(|e| e.0).collect()
-}
-
-/// exit: hands a UDP packet to its flow, starting the flow for a new id. 3.85: never waits: the socket is bound and
-/// connected by the flow's own task (the reader waited for it, and every other stream with it)
-fn exit_udp(s: &Arc<Session>, id: u32, target: &str, data: &[u8]) {
-    s.shared
-        .rx_bytes
-        .fetch_add(data.len() as u64, Ordering::Relaxed);
-    let mut out = s.udp_out.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(f) = out.get_mut(&id) {
-        f.last = now_ms();
-        // a full queue: a lost packet, as UDP is
-        if let Err(mpsc::error::TrySendError::Closed(_)) = f.tx.try_send(data.to_vec()) {
-            out.remove(&id);
-        }
-        return;
-    }
-    if !s.shared.may_dial(target) {
-        return;
-    }
-    // one socket per flow: past the cap the least recently used flows are closed, so a
-    // UDP flood can neither exhaust fds nor lock real flows out
-    if out.len() >= MAX_EXIT_UDP {
-        for old in oldest_eighth(out.iter().map(|(k, f)| (*k, f.last))) {
-            if let Some(f) = out.remove(&old) {
-                f.task.abort();
-            }
-        }
-    }
-    let (tx, rx) = mpsc::channel::<Vec<u8>>(FLOW_QUEUE);
-    if tx.try_send(data.to_vec()).is_err() {
-        return;
-    }
-    static GEN: AtomicU64 = AtomicU64::new(1);
-    let gen = GEN.fetch_add(1, Ordering::Relaxed);
-    let task = tokio::spawn(exit_flow(s.clone(), id, gen, target.to_string(), rx)).abort_handle();
-    if let Some(f) = out.insert(
-        id,
-        ExitFlow {
-            tx,
-            gen,
-            last: now_ms(),
-            task,
-        },
-    ) {
-        f.task.abort();
-    }
-}
-
-/// exit: one UDP flow's socket: packets out from the queue, replies back through the link, until it is idle
-async fn exit_flow(
-    s: Arc<Session>,
-    id: u32,
-    gen: u64,
-    target: String,
-    mut rx: mpsc::Receiver<Vec<u8>>,
-) {
-    let bind = if target.starts_with('[') {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let sock = match tokio::time::timeout(Duration::from_secs(5), async {
-        let sock = UdpSocket::bind(bind).await?;
-        crate::sys::deep_buffers(&sock);
-        sock.connect(target.as_str()).await?;
-        Ok::<_, std::io::Error>(sock)
-    })
-    .await
-    {
-        Ok(Ok(x)) => x,
-        _ => {
-            forget_flow(&s, id, gen);
-            return;
-        }
-    };
-    let mut buf = vec![0u8; 65536];
-    let mut dead = s.dead_tx.subscribe();
-    let mut replied = false;
-    loop {
-        tokio::select! {
-            p = rx.recv() => {
-                let Some(p) = p else { break };
-                // a refused or full send (the target's port closed, a full buffer): a lost packet
-                if let Err(e) = sock.send(&p).await {
-                    if !matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::WouldBlock) && e.raw_os_error() != Some(105) {
-                        break;
-                    }
-                }
-            }
-            r = tokio::time::timeout(Duration::from_secs(10), sock.recv(&mut buf)) => match r {
-                Ok(Ok(n)) => {
-                    replied = true;
-                    if let Some(f) = s.udp_out.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
-                        f.last = now_ms();
-                    }
-                    // a reply too big for one record cannot be framed: lost
-                    if 5 + 1 + n > super::link::MAX_RECORD {
-                        continue;
-                    }
-                    let mut p = Vec::with_capacity(1 + n);
-                    p.push(0);
-                    p.extend_from_slice(&buf[..n]);
-                    s.shared.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                    if !s.send_udp_frame(frame(UDP, id, &p)).await {
-                        break;
-                    }
-                }
-                // an ICMP "port unreachable" for an earlier packet: the flow goes on
-                Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
-                Ok(Err(_)) => break,
-                // quiet for a while: close the flow once it has been idle too long (sooner if the
-                // target never answered, as flood flows do)
-                Err(_) => {
-                    let last = s.udp_out.lock().unwrap_or_else(|e| e.into_inner()).get(&id).map(|f| f.last).unwrap_or(0);
-                    let limit = if replied { EXIT_UDP_IDLE } else { EXIT_UDP_IDLE_NEW };
-                    if now_ms().saturating_sub(last) > limit {
-                        break;
-                    }
-                }
-            },
-            _ = died(&mut dead) => break,
-        }
-    }
-    forget_flow(&s, id, gen);
-}
-
-/// Takes the flow out of the table, only when it is still this one (it may have been evicted and opened again)
-fn forget_flow(s: &Session, id: u32, gen: u64) {
-    let mut out = s.udp_out.lock().unwrap_or_else(|e| e.into_inner());
-    if out.get(&id).is_some_and(|f| f.gen == gen) {
-        out.remove(&id);
     }
 }
 
@@ -938,12 +899,12 @@ async fn pipe(
                 Err(_) => break,
             }
             s1.shared.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-            if !s1.send(frame(DATA, id, &buf[..n])).await {
+            if !s1.send(&s1.out.data, frame(DATA, id, &buf[..n])).await {
                 break;
             }
         }
-        // (a link that is gone takes the stream with it: nothing to tell)
-        s1.send(frame(FIN, id, &[])).await;
+        // behind its last bytes (a link that is gone takes the stream with it: nothing to tell)
+        s1.send(&s1.out.data, frame(FIN, id, &[])).await;
     };
     let s2 = s.clone();
     let down = async move {
@@ -960,10 +921,11 @@ async fn pipe(
                 // the user is gone: this end stops taking data for it (3.85: it went on queueing what the other
                 // side still sent) and tells the other side to stop sending
                 s2.rst(id);
-                s2.send(frame(RST, id, &[])).await;
+                s2.send(&s2.out.control, frame(RST, id, &[])).await;
                 break;
             }
-            if !s2.send(frame(WIN, id, &(n as u32).to_be_bytes())).await {
+            let more = frame(WIN, id, &(n as u32).to_be_bytes());
+            if !s2.send(&s2.out.control, more).await {
                 break;
             }
         }
@@ -980,231 +942,5 @@ async fn pipe(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A raw link: the exit side as a Session, the other end bare (it sends whatever frames the test wants)
-    async fn exit_and_raw(allowed: &[&str]) -> (Arc<Session>, Tx, Rx) {
-        let shared = Arc::new(Shared::default());
-        shared
-            .allowed
-            .lock()
-            .unwrap()
-            .extend(allowed.iter().map(|x| x.to_string()));
-        exit_with(shared).await
-    }
-
-    /// The same as one more link of the tunnel side `shared`
-    async fn exit_with(shared: Arc<Shared>) -> (Arc<Session>, Tx, Rx) {
-        let (a, b) = tokio::io::duplex(1 << 22);
-        let (ra, rb) = (
-            super::super::link::Raw::Stream(Box::new(a)),
-            super::super::link::Raw::Stream(Box::new(b)),
-        );
-        let (x, y) = tokio::join!(
-            super::super::link::handshake(ra, "tok", false, false),
-            super::super::link::handshake(rb, "tok", true, false)
-        );
-        let (etx, erx, _) = x.expect("exit handshake");
-        let (ctx, crx, _) = y.expect("entry handshake");
-        (Session::start_with(etx, erx, false, shared, None), ctx, crx)
-    }
-
-    /// 4.1: an end that restarts says so (BYE), and one that crashed is known by its new run (HELLO): its old links
-    /// are dropped at once instead of taking traffic until their silence ends them
-    #[tokio::test]
-    async fn the_links_of_an_earlier_run_go_at_once() {
-        let shared = Arc::new(Shared::default());
-        let (a, mut atx, mut arx) = exit_with(shared.clone()).await;
-        let (b, mut btx, _brx) = exit_with(shared.clone()).await;
-        let (old, mut otx, _orx) = exit_with(shared.clone()).await;
-        // this end names its run as the first thing on a link
-        let hi = next_of(&mut arx, HELLO, 2000).await.expect("a hello");
-        assert_eq!(hi[5..], shared.run.0);
-        let gone = |s: Arc<Session>| async move {
-            tokio::time::timeout(Duration::from_secs(2), s.closed())
-                .await
-                .is_ok()
-        };
-        // two links of the other end's first run, and one of an end that knows no HELLO
-        for tx in [&mut atx, &mut btx] {
-            tx.send(&frame(HELLO, 0, b"first-01")).await.unwrap();
-        }
-        tx_ping(&mut atx).await;
-        assert!(next_of(&mut arx, PONG, 2000).await.is_some() && a.is_alive() && b.is_alive());
-        // it crashed and is back: one new link is enough to end both old ones
-        let (c, mut ctx, mut crx) = exit_with(shared.clone()).await;
-        ctx.send(&frame(HELLO, 0, b"second-2")).await.unwrap();
-        assert!(gone(a).await && gone(b).await);
-        assert!(c.is_alive() && old.is_alive());
-        // a restart that says goodbye ends its link by itself
-        otx.send(&frame(BYE, 0, &[])).await.unwrap();
-        assert!(gone(old).await);
-        // and this end says it too, before it closes
-        let leaving = c.clone();
-        let bye = tokio::spawn(async move { leaving.bye().await });
-        assert!(next_of(&mut crx, BYE, 2000).await.is_some());
-        bye.await.unwrap();
-        assert!(!c.is_alive());
-    }
-
-    async fn tx_ping(tx: &mut Tx) {
-        tx.send(&frame(PING, 0, &now_ms().to_be_bytes()))
-            .await
-            .unwrap();
-    }
-
-    /// A session killed before its tasks first ran (a link that came up as the tunnel stopped) still closes its
-    /// connection: the tasks see the kill that came before they subscribed, so the other side is not left with
-    /// a link nobody serves. Single-threaded: nothing runs between the start and the kill.
-    #[tokio::test]
-    async fn a_session_killed_before_its_tasks_ran_still_closes_the_link() {
-        let (s, _ctx, mut crx) = exit_and_raw(&[]).await;
-        s.kill();
-        let gone = tokio::time::timeout(CLOSE_TIMEOUT * 3, async {
-            while crx.recv().await.is_ok() {}
-        })
-        .await;
-        assert!(gone.is_ok(), "the killed side kept the link open");
-    }
-
-    /// the next frame of type `t` from the exit within `ms`
-    async fn next_of(rx: &mut Rx, t: u8, ms: u64) -> Option<Vec<u8>> {
-        let end = tokio::time::Instant::now() + Duration::from_millis(ms);
-        loop {
-            let f = tokio::time::timeout_at(end, rx.recv()).await.ok()?.ok()?;
-            if f[0] == t {
-                return Some(f);
-            }
-        }
-    }
-
-    /// 3.85: a peer that ignores its window has that stream cut, the link and its other streams stay; an id in use
-    /// is not opened again; no more than MAX_SLOTS streams
-    #[tokio::test]
-    async fn a_peer_past_its_window_is_cut_and_streams_are_bounded() {
-        // a target that takes the connection and never reads
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target = l.local_addr().unwrap().to_string();
-        let hold = tokio::spawn(async move {
-            let mut held = vec![];
-            while let Ok((c, _)) = l.accept().await {
-                held.push(c);
-            }
-        });
-        let (s, mut tx, mut rx) = exit_and_raw(&[&target]).await;
-        tx.send(&frame(OPEN, 1, target.as_bytes())).await.unwrap();
-        tx.send(&frame(OPEN, 1, b"10.0.0.1:22")).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(
-            s.slots.lock().unwrap().len(),
-            1,
-            "a second OPEN of id 1 is ignored"
-        );
-        // 16 MiB without waiting for a single WIN: far past the window and the socket buffers
-        let chunk = vec![7u8; CHUNK];
-        let mut cut = None;
-        for _ in 0..1024 {
-            if tx.send(&frame(DATA, 1, &chunk)).await.is_err() {
-                break;
-            }
-            if let Ok(Ok(f)) = tokio::time::timeout(Duration::from_millis(1), rx.recv()).await {
-                if f[0] == RST {
-                    cut = Some(f);
-                    break;
-                }
-            }
-        }
-        let cut = match cut {
-            Some(f) => f,
-            None => next_of(&mut rx, RST, 3000)
-                .await
-                .expect("the stream is reset"),
-        };
-        assert_eq!(u32::from_be_bytes([cut[1], cut[2], cut[3], cut[4]]), 1);
-        assert!(s.is_alive(), "only the stream goes, not the link");
-        // PING is still answered
-        tx.send(&frame(PING, 0, &42u64.to_be_bytes()))
-            .await
-            .unwrap();
-        assert!(next_of(&mut rx, PONG, 3000).await.is_some());
-        // the stream table has a ceiling
-        s.slots.lock().unwrap().clear();
-        for id in 0..MAX_SLOTS as u32 {
-            assert!(s.add_slot(10_000 + id).is_some());
-        }
-        assert!(s.add_slot(99).is_none());
-        hold.abort();
-    }
-
-    /// 3.85: a UDP packet that cannot be framed (a target over 255 bytes, a frame over one record) is dropped and
-    /// the link goes on
-    #[tokio::test]
-    async fn an_unframable_udp_packet_is_dropped_not_the_link() {
-        let (a, b) = tokio::io::duplex(1 << 20);
-        let (ra, rb) = (
-            super::super::link::Raw::Stream(Box::new(a)),
-            super::super::link::Raw::Stream(Box::new(b)),
-        );
-        let (x, y) = tokio::join!(
-            super::super::link::handshake(ra, "tok", true, false),
-            super::super::link::handshake(rb, "tok", false, false)
-        );
-        let (etx, erx, _) = x.unwrap();
-        let (_xtx, mut xrx, _) = y.unwrap();
-        let entry = Session::start_with(etx, erx, true, Arc::new(Shared::default()), None);
-        let long = "a".repeat(300);
-        assert!(entry.send_udp(1, &long, b"x").await);
-        assert!(
-            entry
-                .send_udp(
-                    2,
-                    "127.0.0.1:53",
-                    &vec![0u8; super::super::link::MAX_RECORD]
-                )
-                .await
-        );
-        assert!(entry.send_udp(3, "127.0.0.1:53", b"fits").await);
-        let f = next_of(&mut xrx, UDP, 2000)
-            .await
-            .expect("the packet that fits arrives");
-        assert_eq!(
-            u32::from_be_bytes([f[1], f[2], f[3], f[4]]),
-            3,
-            "the ones that do not fit never went"
-        );
-        assert!(entry.is_alive());
-    }
-
-    /// the monotonic clock never goes back and starts far from 0
-    #[test]
-    fn mux_time_is_monotonic() {
-        let a = now_ms();
-        let b = now_ms();
-        assert!(b >= a && a >= 1 << 32);
-        assert!(wall_ms() > 1_600_000_000_000);
-    }
-
-    /// An exit with nothing to forward (a smart test) dials nothing the entry names, loopback least of all
-    #[test]
-    fn an_exit_dials_only_what_it_forwards() {
-        let s = super::Shared::default();
-        assert!(!s.may_dial("127.0.0.1:8080") && !s.may_dial("10.0.0.1:22"));
-        s.allowed.lock().unwrap().insert("127.0.0.1:51820".into());
-        assert!(s.may_dial("127.0.0.1:51820") && !s.may_dial("127.0.0.1:8080"));
-    }
-
-    #[test]
-    fn evicts_the_oldest_eighth() {
-        // keys 0..800, last use = key reversed, so the oldest are the highest keys
-        let mut got = oldest_eighth((0u32..800).map(|k| (k, 1000 - k as u64)));
-        got.sort();
-        assert_eq!(got, (700..800).collect::<Vec<_>>());
-        assert_eq!(
-            oldest_eighth([(7u32, 5)].into_iter()),
-            vec![7],
-            "a tiny table still frees one"
-        );
-        assert!(oldest_eighth(std::iter::empty::<(u32, u64)>()).is_empty());
-    }
-}
+#[path = "mux_tests.rs"]
+mod tests;

@@ -574,36 +574,8 @@ fn quality_summary_counts_late_packets_as_lost() {
     assert_eq!(r["ping"].as_u64(), Some(70));
 }
 
-/// UDP and TCP lanes (`engine::lane`): with both kinds going, UDP stays on the first half of the links
-/// and TCP on the rest; one kind alone, or one link, uses every link; a flow always gets the same link.
-#[test]
-fn udp_and_tcp_get_their_own_links() {
-    use super::engine::lane;
-    for len in 2..=16usize {
-        let u = len.div_ceil(2);
-        for key in 0..64usize {
-            assert!(
-                lane(len, key, true, true) < u,
-                "udp len {} key {}",
-                len,
-                key
-            );
-            let t = lane(len, key, false, true);
-            assert!(t >= u && t < len, "tcp len {} key {}", len, key);
-            assert_eq!(lane(len, key, true, true), lane(len, key, true, true));
-            assert_eq!(lane(len, key, true, false), key % len);
-        }
-        // every link of a lane is used
-        let used: std::collections::HashSet<usize> =
-            (0..64).map(|k| lane(len, k, true, true)).collect();
-        assert_eq!(used.len(), u);
-    }
-    assert_eq!(lane(1, 7, true, true), 0);
-    assert_eq!(lane(1, 7, false, true), 0);
-}
-
-/// The datagram lane (`dgram.rs`) of a UDP transport: both ends agree on it for every link, small UDP
-/// packets take it and big ones the ordered stream, both come back intact and complete; TCP still works.
+/// The datagram lane (`dgram.rs`) of a UDP transport: both ends agree on it for every link, and UDP packets of every
+/// size a VPN sends come back over it intact and complete (the big ones go in two pieces); TCP still works.
 async fn lane_check(transport: &str, base: u16) {
     let (entry, exit) = pair(transport, "reverse", base, "token-for-tests-0123456789");
     tcp_echo(base + 2).await;
@@ -637,8 +609,8 @@ async fn lane_check(transport: &str, base: u16) {
     let u = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     u.connect(("127.0.0.1", base + 3)).await.unwrap();
     let mut b = vec![0u8; 4096];
-    // a game-sized packet (lane) and a full-size one (stream), many times each
-    for size in [80usize, 1000, 1300] {
+    // a game's packet, then WireGuard, Hysteria2 and QUIC full of data, up to a whole Ethernet frame
+    for size in [80usize, 1000, 1312, 1452, 1500] {
         let mut back = 0;
         for i in 0..40u32 {
             let mut p = vec![(i % 251) as u8; size];
@@ -816,4 +788,34 @@ fn one_listener_per_entry_port_and_ipv6_in_brackets() {
     assert_eq!(super::engine::host_port("::1", 80), "[::1]:80");
     assert_eq!(super::engine::host_port("[::1]", 80), "[::1]:80");
     assert_eq!(super::engine::host_port("10.0.0.1", 80), "10.0.0.1:80");
+}
+
+/// 4.3: a tunnel that only got another name goes on with its users on it (it was started again); a change of what it
+/// does starts it again
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_name_does_not_restart_a_tunnel() {
+    let (mut es, xs) = pair("tcp", "reverse", 23200, "token-for-tests-0123456789");
+    tcp_echo(23202).await;
+    let mgr = super::engine::Manager::default();
+    mgr.apply(vec![es.clone()]).await;
+    let exit = Running::start(xs);
+    assert!(wait_links(&exit, 3).await, "{:?}", exit.status().error);
+    let mut c = TcpStream::connect(("127.0.0.1", 23201)).await.unwrap();
+    let mut b = [0u8; 5];
+    c.write_all(b"first").await.unwrap();
+    c.read_exact(&mut b).await.unwrap();
+    es.name = "another name".into();
+    mgr.apply(vec![es.clone()]).await;
+    c.write_all(b"after").await.unwrap();
+    c.read_exact(&mut b).await.unwrap();
+    assert_eq!(&b, b"after");
+    es.path = "/other".into();
+    mgr.apply(vec![es]).await;
+    let end = tokio::time::timeout(Duration::from_secs(5), c.read(&mut b)).await;
+    assert!(
+        matches!(end, Ok(Ok(0) | Err(_))),
+        "the connection outlived its tunnel: {end:?}"
+    );
+    mgr.leave().await;
+    exit.stop().await;
 }

@@ -38,18 +38,49 @@ pub fn logged(what: &str, prog: &str, args: &[&str], secs: u64) -> bool {
     ok
 }
 
+/// Says a fault that may come back with every packet once a minute, not every time
+pub struct Seldom(std::sync::Mutex<Option<std::time::Instant>>);
+
+impl Seldom {
+    const EVERY: Duration = Duration::from_secs(60);
+
+    pub(crate) const fn new() -> Seldom {
+        Seldom(std::sync::Mutex::new(None))
+    }
+
+    pub fn say(&self, what: impl FnOnce() -> String) {
+        if self.due(std::time::Instant::now()) {
+            eprintln!("{} (said once a minute)", what());
+        }
+    }
+
+    fn due(&self, now: std::time::Instant) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let due = last.is_none_or(|t| now.saturating_duration_since(t) >= Self::EVERY);
+        if due {
+            *last = Some(now);
+        }
+        due
+    }
+}
+
 /// How much a tunnel's UDP socket may hold while its task is busy: at 200 Mbit/s the kernel's usual 208 KB is
 /// eight milliseconds, and a burst past it is lost before the tunnel ever sees it
 const UDP_BUFFER: usize = 4 << 20;
 
-/// Gives a UDP (or raw) socket its deep buffers: past the system's limit as root, up to it otherwise. A socket
-/// that keeps its small ones still works, so a refusal is only said once.
+/// Gives a tunnel's own UDP (or raw) socket its deep buffers (`socket_buffers`)
 pub fn deep_buffers(s: &impl std::os::fd::AsFd) {
+    socket_buffers(s, UDP_BUFFER);
+}
+
+/// Gives a socket buffers of `bytes` each way: past the system's limit as root, up to it otherwise. A socket
+/// that keeps its small ones still works, so a refusal is only said once.
+pub fn socket_buffers(s: &impl std::os::fd::AsFd, bytes: usize) {
     static SAID: std::sync::Once = std::sync::Once::new();
     let r = socket2::SockRef::from(s);
     let force = |opt: libc::c_int| {
         use std::os::fd::AsRawFd;
-        let v = UDP_BUFFER as libc::c_int;
+        let v = bytes as libc::c_int;
         // SAFETY: the descriptor is open (borrowed from `s`) and `v` lives through the call
         unsafe {
             libc::setsockopt(
@@ -61,8 +92,8 @@ pub fn deep_buffers(s: &impl std::os::fd::AsFd) {
             ) == 0
         }
     };
-    let rx = force(libc::SO_RCVBUFFORCE) || r.set_recv_buffer_size(UDP_BUFFER).is_ok();
-    let tx = force(libc::SO_SNDBUFFORCE) || r.set_send_buffer_size(UDP_BUFFER).is_ok();
+    let rx = force(libc::SO_RCVBUFFORCE) || r.set_recv_buffer_size(bytes).is_ok();
+    let tx = force(libc::SO_SNDBUFFORCE) || r.set_send_buffer_size(bytes).is_ok();
     if !(rx && tx) {
         SAID.call_once(|| eprintln!("tunnel sockets keep the system's small buffers"));
     }
@@ -155,6 +186,14 @@ mod tests {
         deep_buffers(&s);
         let after = socket2::SockRef::from(&s).recv_buffer_size().expect("size");
         assert!(after >= before, "{} {}", before, after);
+    }
+
+    #[test]
+    fn a_fault_of_every_packet_is_said_once_a_minute() {
+        let s = Seldom::new();
+        let t = std::time::Instant::now();
+        assert!(s.due(t) && !s.due(t) && !s.due(t + Seldom::EVERY / 2));
+        assert!(s.due(t + Seldom::EVERY) && !s.due(t + Seldom::EVERY));
     }
 
     #[test]

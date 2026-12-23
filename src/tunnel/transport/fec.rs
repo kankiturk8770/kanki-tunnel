@@ -8,13 +8,20 @@
 //! `max_delay` is closed early with the packets it has and a proportional number of parity shards
 //! (at least one), so FEC never holds recovery back by more than that. A receiver that has any
 //! `k` of a group's `k + m` shards rebuilds the missing data.
+//!
+//! Several encoders may feed one decoder (`game` codes the game apart from the stream): they take their
+//! group numbers from one counter, when a group opens, so the numbers a decoder sees stay close together.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// Groups a receiver keeps while waiting for their missing shards.
-const KEEP_GROUPS: usize = 32;
+/// Groups a receiver keeps while waiting for their missing shards: the repairs of a lone game packet come up to
+/// 30 ms after it, and a busy stream next to it opens many groups meanwhile.
+const KEEP_GROUPS: usize = 128;
+
+/// Most repairs of a packet that is alone in its group
+const LONE_PARITY: usize = 2;
 
 /// A shard to send, as the encoder hands it out.
 #[derive(Debug, PartialEq, Eq)]
@@ -41,6 +48,7 @@ pub struct FecEncoder {
     data: usize,
     parity: usize,
     max_delay: Duration,
+    /// The open group's number (from the caller's counter).
     group: u32,
     /// The open group's data shards (`len (2) | packet`, unpadded).
     shards: Vec<Vec<u8>>,
@@ -89,8 +97,18 @@ impl FecEncoder {
     }
 
     /// Adds a packet to the open group: `send` gets its data shard at once, and the group's
-    /// parity shards if this filled it.
-    pub fn push(&mut self, packet: &[u8], now: Instant, send: &mut impl FnMut(Shard<'_>)) {
+    /// parity shards if this filled it. The packet that opens a group takes its number from `next`.
+    pub fn push(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+        next: &mut u32,
+        send: &mut impl FnMut(Shard<'_>),
+    ) {
+        if self.shards.is_empty() {
+            self.group = *next;
+            *next = next.wrapping_add(1);
+        }
         let len = u16::try_from(packet.len()).unwrap_or(u16::MAX) as usize;
         let packet = &packet[..packet.len().min(len)];
         let mut shard = Vec::with_capacity(packet.len() + 2);
@@ -125,13 +143,16 @@ impl FecEncoder {
         if k == 0 {
             return;
         }
-        // Full groups get `parity`; a group closed early gets as many in proportion, but a sparse one (a game:
-        // a packet every 15-30 ms, so one or two in a group) gets all of them: its one repair shard alone was
-        // lost together with the packet in any short outage, and a few small shards cost nothing.
-        let mut m = if k * 2 <= self.data {
+        // A full group gets `parity`. One closed early gets as many in proportion, at least one and never more than
+        // it has packets (a lone one: at most two): a game sends one packet every 15-30 ms, so nearly all of its
+        // groups hold one, and with all three repairs of 8:3 for each it took four times its bandwidth on a clean
+        // line. The repairs go apart in time (`game`), so an outage that took the packet does not take them.
+        let mut m = if k >= self.data {
             self.parity
         } else {
-            (self.parity * k).div_ceil(self.data).max(1)
+            (self.parity * k)
+                .div_ceil(self.data)
+                .clamp(1, k.max(LONE_PARITY))
         };
         if self.cap {
             // the circuit breaker: never more than twice the bytes; a clean line sends no repairs
@@ -140,7 +161,6 @@ impl FecEncoder {
         if m == 0 {
             self.shards.clear();
             self.opened = None;
-            self.group = self.group.wrapping_add(1);
             return;
         }
         let size = self
@@ -166,7 +186,6 @@ impl FecEncoder {
         }
         self.shards.clear();
         self.opened = None;
-        self.group = self.group.wrapping_add(1);
     }
 }
 
@@ -315,7 +334,7 @@ mod tests {
         let now = tokio::time::Instant::now();
         let mut parity: Vec<(u32, u8, u8, u8, Vec<u8>)> = vec![];
         for p in [&b"first packet"[..], &b"second"[..]] {
-            enc.push(p, now, &mut |s| {
+            enc.push(p, now, &mut 0, &mut |s| {
                 if let Shard::Parity {
                     group,
                     index,
@@ -348,14 +367,14 @@ mod tests {
     #[test]
     fn recovery_keeps_working_after_the_group_number_wraps() {
         let mut enc = FecEncoder::new(2, 1, std::time::Duration::from_secs(1));
-        enc.group = u32::MAX - 40;
+        let mut next = u32::MAX - 40;
         let mut dec = FecDecoder::default();
         let now = tokio::time::Instant::now();
         let mut lost_and_back = 0;
         for i in 0..100u32 {
             let mut shards: Vec<(bool, u32, u8, u8, u8, Vec<u8>)> = vec![];
             for p in [format!("a{}", i), format!("b{}", i)] {
-                enc.push(p.as_bytes(), now, &mut |s| match s {
+                enc.push(p.as_bytes(), now, &mut next, &mut |s| match s {
                     Shard::Data {
                         group,
                         index,
@@ -456,9 +475,10 @@ mod tests {
     fn a_full_group_sends_data_then_parity() {
         let now = Instant::now();
         let mut e = FecEncoder::new(4, 2, Duration::from_millis(20));
+        let mut next = 0;
         let mut sent = Vec::new();
         for i in 0..4 {
-            e.push(&packet(i), now, &mut collect(&mut sent));
+            e.push(&packet(i), now, &mut next, &mut collect(&mut sent));
         }
         assert_eq!(sent.len(), 6);
         assert!(matches!(sent[3], Sent::Data(0, 3, _)));
@@ -469,7 +489,7 @@ mod tests {
             None,
             "the next group opens with its first packet"
         );
-        e.push(&packet(9), now, &mut collect(&mut sent));
+        e.push(&packet(9), now, &mut next, &mut collect(&mut sent));
         assert!(matches!(sent[6], Sent::Data(1, 0, _)));
     }
 
@@ -479,10 +499,11 @@ mod tests {
         let (k, m) = (5, 3);
         let now = Instant::now();
         let mut e = FecEncoder::new(k, m, Duration::from_millis(20));
+        let mut next = 0;
         let mut sent = Vec::new();
         let packets: Vec<_> = (0..k).map(packet).collect();
         for p in &packets {
-            e.push(p, now, &mut collect(&mut sent));
+            e.push(p, now, &mut next, &mut collect(&mut sent));
         }
         assert_eq!(sent.len(), k + m);
         let n = k + m;
@@ -504,11 +525,13 @@ mod tests {
         let delay = Duration::from_millis(20);
         let start = Instant::now();
         let mut e = FecEncoder::new(10, 3, delay);
+        let mut next = 0;
         let mut sent = Vec::new();
-        e.push(&packet(1), start, &mut collect(&mut sent));
+        e.push(&packet(1), start, &mut next, &mut collect(&mut sent));
         e.push(
             &packet(2),
             start + Duration::from_millis(5),
+            &mut next,
             &mut collect(&mut sent),
         );
         assert_eq!(
@@ -519,11 +542,11 @@ mod tests {
         e.close_if_due(start + Duration::from_millis(19), &mut collect(&mut sent));
         assert_eq!(sent.len(), 2, "not due yet");
         e.close_if_due(start + delay, &mut collect(&mut sent));
-        // 2 of 10 data shards: a sparse group gets all 3 parity shards (any 2 of the 5 rebuild it)
-        assert_eq!(sent.len(), 5);
-        assert!(matches!(sent[2], Sent::Parity(0, 0, 2, 3, _)));
+        // 2 of 10 data shards: one of the three parity shards, the group's share
+        assert_eq!(sent.len(), 3);
+        assert!(matches!(sent[2], Sent::Parity(0, 0, 2, 1, _)));
         assert_eq!(e.deadline(), None);
-        for lost in [vec![0], vec![1], vec![0, 1], vec![0, 2, 3]] {
+        for lost in [vec![0], vec![1], vec![2]] {
             assert_eq!(receive(&sent, &lost), sorted(vec![packet(1), packet(2)]));
         }
     }
@@ -533,10 +556,11 @@ mod tests {
         let (k, m) = (4, 2);
         let now = Instant::now();
         let mut e = FecEncoder::new(k, m, Duration::from_millis(20));
+        let mut next = 0;
         let mut sent = Vec::new();
         let packets: Vec<_> = (0..k).map(packet).collect();
         for p in &packets {
-            e.push(p, now, &mut collect(&mut sent));
+            e.push(p, now, &mut next, &mut collect(&mut sent));
         }
         // data shard 1 is lost; parity arrives first; duplicates are harmless
         let mut d = FecDecoder::default();
@@ -558,10 +582,64 @@ mod tests {
     #[test]
     fn old_groups_are_forgotten() {
         let mut d = FecDecoder::default();
-        for g in 0..40u32 {
+        for g in 0..(KEEP_GROUPS as u32 + 8) {
             d.data(g, 0, &[1, 0, 42]);
         }
         // group 0 is gone: answering for it does nothing and does not panic
         assert!(d.data(0, 1, &[1, 0, 43]).is_empty());
+    }
+    /// 4.3: a packet alone in its group costs one repair with the usual 8:3 (it was three: four times the bytes on a
+    /// clean line), never more than two whatever is asked for; a full group still gets all of them
+    #[test]
+    fn a_lone_packet_gets_few_repairs() {
+        let delay = Duration::from_millis(4);
+        let now = Instant::now();
+        let repairs = |data: usize, parity: usize, packets: usize| {
+            let mut e = FecEncoder::new(data, parity, delay);
+            let mut sent = Vec::new();
+            for i in 0..packets {
+                e.push(&packet(i), now, &mut 0, &mut collect(&mut sent));
+            }
+            e.close_if_due(now + delay, &mut collect(&mut sent));
+            let (d, p): (Vec<_>, Vec<_>) = sent.iter().partition(|s| matches!(s, Sent::Data(..)));
+            assert_eq!(d.len(), packets);
+            p.len()
+        };
+        assert_eq!(repairs(8, 3, 1), 1);
+        assert_eq!(repairs(8, 3, 2), 1);
+        assert_eq!(repairs(8, 3, 4), 2);
+        assert_eq!(repairs(8, 3, 8), 3);
+        assert_eq!(repairs(2, 8, 1), 2);
+        assert_eq!(repairs(2, 8, 2), 8);
+        assert_eq!(repairs(20, 1, 1), 1);
+    }
+
+    /// 4.3: two encoders on one counter (the game next to the stream) feed one decoder: every lost packet comes back,
+    /// also when the groups of the one open while a group of the other is still open
+    #[test]
+    fn two_encoders_share_one_decoder() {
+        let delay = Duration::from_millis(4);
+        let now = Instant::now();
+        let mut next = u32::MAX - 3;
+        let (mut game, mut stream) = (FecEncoder::new(8, 3, delay), FecEncoder::new(8, 3, delay));
+        let mut sent = Vec::new();
+        for round in 0..20 {
+            game.push(&packet(round), now, &mut next, &mut collect(&mut sent));
+            for i in 0..20 {
+                stream.push(&packet(100 + i), now, &mut next, &mut collect(&mut sent));
+            }
+            game.close_if_due(now + delay, &mut collect(&mut sent));
+        }
+        let mut d = FecDecoder::default();
+        let mut back = Vec::new();
+        for s in &sent {
+            match s {
+                // the only packet of every game group is lost
+                Sent::Data(_, _, shard) if (0..20).any(|r| shard[2..] == packet(r)) => {}
+                Sent::Data(g, idx, shard) => assert!(d.data(*g, *idx, shard).is_empty()),
+                Sent::Parity(g, idx, k, m, shard) => back.extend(d.parity(*g, *idx, *k, *m, shard)),
+            }
+        }
+        assert_eq!(back, (0..20).map(packet).collect::<Vec<_>>());
     }
 }

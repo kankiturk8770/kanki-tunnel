@@ -108,48 +108,18 @@ pub(crate) fn client_config(transport: Arc<TransportConfig>) -> Res<ClientConfig
     Ok(cfg)
 }
 
-/// How long the second copy of a lane payload waits on QUIC, so it travels in a packet of its own
-const DUP_GAP_MS: u64 = 3;
-
 /// The datagram lane of a QUIC connection (`dgram.rs`), carried by QUIC's own unreliable datagrams.
 /// None when the other end does not take datagrams. The pumps end with the connection.
 pub(super) fn quic_lane(conn: &quinn::Connection) -> Option<Arc<super::dgram::Port>> {
     let max = conn.max_datagram_size()?;
-    let (port, end) = super::dgram::Port::pair_twice(max);
+    let (port, end) = super::dgram::Port::pair(max);
     let super::dgram::RelayEnd {
         out: mut lane_out,
         inbox,
     } = end;
     let c1 = conn.clone();
-    // 3.85: the second copies wait in one bounded queue with one task (a task was spawned per payload)
-    let (later_tx, mut later_rx) =
-        tokio::sync::mpsc::channel::<(tokio::time::Instant, Vec<u8>)>(DUP_QUEUE);
-    let c3 = conn.clone();
     tokio::spawn(async move {
-        while let Some((at, w)) = later_rx.recv().await {
-            tokio::time::sleep_until(at).await;
-            if !send_lost_ok(&c3, w) {
-                break;
-            }
-        }
-    });
-    tokio::spawn(async move {
-        let mut last: Vec<u8> = vec![];
         while let Some(w) = lane_out.recv().await {
-            // the second copy of a payload (`dgram::Port::pair_twice`): QUIC would put both in one
-            // packet and a lost packet would take both, so it leaves a few ms later in its own
-            if w == last {
-                let at = tokio::time::Instant::now() + Duration::from_millis(DUP_GAP_MS);
-                // a full queue: that copy is not sent (the first one went)
-                if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
-                    later_tx.try_send((at, w))
-                {
-                    break;
-                }
-                last.clear();
-                continue;
-            }
-            last.clone_from(&w);
             if !send_lost_ok(&c1, w) {
                 break;
             }
@@ -171,9 +141,6 @@ pub(super) fn quic_lane(conn: &quinn::Connection) -> Option<Arc<super::dgram::Po
     });
     Some(port)
 }
-
-/// Second copies waiting for their gap at most
-const DUP_QUEUE: usize = 1024;
 
 /// One lane datagram out: false when the connection is gone. Too big for the path right now, or datagrams off:
 /// a lost datagram, like on UDP
@@ -286,65 +253,19 @@ pub(super) async fn open_primed(
 
 // ------------------------------------------------------------------ KCP
 
-fn kcp_config() -> tokio_kcp::KcpConfig {
-    tokio_kcp::KcpConfig {
-        stream: true,
-        nodelay: tokio_kcp::KcpNoDelayConfig::fastest(),
-        // 1150 leaves room in the 1232-byte wire budget (salamander.rs MAX_WIRE) so the obfuscation
-        // relay can add its random padding to full-size KCP datagrams too. With mtu 1350 every full
-        // datagram was exactly 13 + 1350 = 1363 bytes on the wire — a fixed-size signature DPI can
-        // recognise even though the KCP header itself is hidden.
-        mtu: 1150,
-        wnd_size: (1024, 1024),
-        session_expire: Duration::from_secs(45),
-        ..Default::default()
-    }
-}
+/// 1150 leaves room in the 1232-byte wire budget (salamander.rs MAX_WIRE) so the obfuscation
+/// relay can add its random padding to full-size KCP datagrams too. With mtu 1350 every full
+/// datagram was exactly 13 + 1350 = 1363 bytes on the wire — a fixed-size signature DPI can
+/// recognise even though the KCP header itself is hidden.
+const KCP_MTU: usize = 1150;
 
 /// Starts a KCP listener. KCP runs on a private loopback socket; the obfuscation relay owns the
 /// public UDP port, so nothing with a KCP header is ever sent on the wire.
 pub async fn serve_kcp(port: u16, token: &str, out: Inbox, sem: Arc<Semaphore>) -> Res<Bag> {
-    let mut inner = tokio_kcp::KcpListener::bind(kcp_config(), "127.0.0.1:0").await?;
-    let local = inner.local_addr()?;
-    let (obfs, gone) = super::obfs::server(port, token, local).await?;
-    let task = tokio::spawn(async move {
-        // the relay lives as long as this loop; when the loop is stopped the relay stops with it
-        let ports = obfs.ports.clone();
-        let _obfs = obfs;
-        loop {
-            let (stream, from) = match inner.accept().await {
-                Ok(x) => x,
-                Err(_) => {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    continue;
-                }
-            };
-            // bound half-open / concurrent sessions exactly like the QUIC listener: a permit is
-            // held for the life of the stream, so a flood of handshakes cannot exhaust the server
-            let Ok(permit) = sem.clone().try_acquire_owned() else {
-                drop(stream);
-                continue;
-            };
-            let io: BoxIo = Box::new(KcpHeld {
-                stream,
-                _permit: permit,
-            });
-            // the client's datagram lane comes with its stream (`dgram.rs`)
-            let raw = match ports
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&from)
-            {
-                Some(p) => Raw::Dg(io, p),
-                None => Raw::Stream(io),
-            };
-            if out.send((raw, "kcp".to_string())).await.is_err() {
-                break;
-            }
-        }
-    });
+    let (inner, local) = super::kcp::listen(KCP_MTU).await?;
+    let (relay, gone) = super::obfs::server(port, token, local).await?;
     Ok(Bag {
-        tasks: vec![task],
+        tasks: vec![super::kcp::accept_loop("kcp", inner, relay, (), out, sem)],
         endpoints: vec![],
         ports: vec![gone],
     })
@@ -385,13 +306,7 @@ impl AsyncWrite for KcpHeld {
 pub async fn kcp_dial(remote: &str, token: &str) -> Res<Raw> {
     let addr = resolve(remote).await?;
     let obfs = super::obfs::client(addr, token).await?;
-    let cfg = kcp_config();
-    let stream = tokio::time::timeout(
-        Duration::from_secs(12),
-        tokio_kcp::KcpStream::connect(&cfg, obfs.local),
-    )
-    .await
-    .map_err(|_| "kcp connect timeout")??;
+    let stream = super::kcp::dial(KCP_MTU, obfs.local).await?;
     // keep the relay alive for the life of the stream
     let port = obfs.port.clone();
     Ok(Raw::Dg(

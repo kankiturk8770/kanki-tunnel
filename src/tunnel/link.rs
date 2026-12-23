@@ -7,7 +7,7 @@
 //! Records are ChaCha20-Poly1305 with a counter nonce; on a byte stream the length is sealed too,
 //! so nothing on the wire has fixed bytes.
 
-use chacha20poly1305::aead::Aead;
+use chacha20poly1305::aead::{Aead, AeadInPlace};
 use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit, Nonce};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -18,7 +18,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
@@ -66,18 +68,23 @@ impl Cipher {
             pad,
         }
     }
-    /// plain record -> what gets sealed (with real length and filler when padding is on)
-    fn pack(&self, pt: &[u8]) -> Vec<u8> {
+    /// How long the body of a record of `len` bytes is: with its real length and filler when padding is on
+    fn body_len(&self, len: usize) -> usize {
         if !self.pad {
-            return pt.to_vec();
+            return len;
         }
-        let room = 65535usize.saturating_sub(2 + pt.len());
-        let pad = record_pad(pt.len()).min(room);
-        let mut v = Vec::with_capacity(2 + pt.len() + pad);
-        v.extend_from_slice(&(pt.len() as u16).to_be_bytes());
-        v.extend_from_slice(pt);
-        v.resize(2 + pt.len() + pad, 0);
-        v
+        let room = 65535usize.saturating_sub(2 + len);
+        2 + len + record_pad(len).min(room)
+    }
+    /// Appends the record `pt` to `out`, its body of `body` bytes (from `body_len`), sealed where it lies
+    fn seal_record(&mut self, pt: &[u8], body: usize, out: &mut Vec<u8>) -> Res<()> {
+        let from = out.len();
+        if self.pad {
+            out.extend_from_slice(&(pt.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(pt);
+        out.resize(from + body, 0);
+        self.seal_tail(out, from)
     }
     /// what was opened -> the plain record
     fn unpack(&self, v: Vec<u8>) -> Res<Vec<u8>> {
@@ -99,11 +106,15 @@ impl Cipher {
         self.n = self.n.wrapping_add(1);
         b
     }
-    fn seal(&mut self, pt: &[u8]) -> Vec<u8> {
+    /// Seals `out[from..]` in place and appends the tag
+    fn seal_tail(&mut self, out: &mut Vec<u8>, from: usize) -> Res<()> {
         let n = self.nonce();
-        self.aead
-            .encrypt(Nonce::from_slice(&n), pt)
-            .unwrap_or_default()
+        let tag = self
+            .aead
+            .encrypt_in_place_detached(Nonce::from_slice(&n), b"", &mut out[from..])
+            .map_err(|_| "a record could not be sealed")?;
+        out.extend_from_slice(&tag);
+        Ok(())
     }
     fn open(&mut self, ct: &[u8]) -> Res<Vec<u8>> {
         let n = self.nonce();
@@ -182,7 +193,8 @@ impl Raw {
         match self {
             Raw::Stream(s) | Raw::Dg(s, _) => {
                 let (r, w) = tokio::io::split(s);
-                (Tx::Stream(w, tx), Rx::Stream(r, rx))
+                let r = BufReader::with_capacity(READ_BUFFER, r);
+                (Tx::Stream(w, tx, Vec::new()), Rx::Stream(r, rx))
             }
             Raw::Ws(ws) => {
                 let (w, r) = ws.split();
@@ -194,13 +206,20 @@ impl Raw {
 
 // ------------------------------------------------------------------ encrypted halves
 
+/// AEAD tag
+const TAG: usize = 16;
+/// What one read may take from a byte stream: a record is read in two parts (its length, then the rest), and with this
+/// several records come with one system call
+const READ_BUFFER: usize = 64 * 1024;
+
 pub enum Tx {
-    Stream(WriteHalf<BoxIo>, Cipher),
+    /// (the buffer a record is built and sealed in, kept from one to the next)
+    Stream(WriteHalf<BoxIo>, Cipher, Vec<u8>),
     Ws(SplitSink<WebSocketStream<BoxIo>, Message>, Cipher),
 }
 
 pub enum Rx {
-    Stream(ReadHalf<BoxIo>, Cipher),
+    Stream(BufReader<ReadHalf<BoxIo>>, Cipher),
     Ws(SplitStream<WebSocketStream<BoxIo>>, Cipher),
 }
 
@@ -210,17 +229,20 @@ impl Tx {
             return Err("record too large".into());
         }
         match self {
-            Tx::Stream(w, c) => {
-                let body = c.pack(pt);
-                let len = (body.len() as u16).to_be_bytes();
-                let mut buf = c.seal(&len);
-                buf.extend_from_slice(&c.seal(&body));
-                w.write_all(&buf).await?;
+            Tx::Stream(w, c, buf) => {
+                let body = c.body_len(pt.len());
+                buf.clear();
+                buf.reserve(2 + TAG + body + TAG);
+                buf.extend_from_slice(&(body as u16).to_be_bytes());
+                c.seal_tail(buf, 0)?;
+                c.seal_record(pt, body, buf)?;
+                w.write_all(buf).await?;
                 w.flush().await?;
             }
             Tx::Ws(w, c) => {
-                let body = c.pack(pt);
-                let ct = c.seal(&body);
+                let body = c.body_len(pt.len());
+                let mut ct = Vec::with_capacity(body + TAG);
+                c.seal_record(pt, body, &mut ct)?;
                 w.send(Message::Binary(ct)).await?;
             }
         }
@@ -229,7 +251,7 @@ impl Tx {
     pub async fn close(&mut self) {
         match self {
             // a link that is closing: an error only says the other side went first
-            Tx::Stream(w, _) => {
+            Tx::Stream(w, _, _) => {
                 if let Err(e) = w.shutdown().await {
                     log_close(&e.to_string());
                 }
@@ -354,9 +376,17 @@ async fn handshake_inner(
 
 // ------------------------------------------------------------------ transports
 
+/// What the kernel may hold of a link that it has not sent yet. Its send buffer grows to megabytes, and what is in it
+/// is past the priorities of the mux: a ping, or a game packet, waited behind all of it. (What is under way does not
+/// count, so a long line is still filled.)
+const NOT_SENT: u32 = 128 * 1024;
+
 fn tune(s: &TcpStream) {
     if let Err(e) = s.set_nodelay(true) {
         eprintln!("tunnel link: TCP_NODELAY: {}", e);
+    }
+    if let Err(e) = socket2::SockRef::from(s).set_tcp_notsent_lowat(NOT_SENT) {
+        eprintln!("tunnel link: TCP_NOTSENT_LOWAT: {}", e);
     }
 }
 
@@ -513,8 +543,8 @@ pub(super) async fn tls_connect(
 
 /// Dials the other side over the chosen transport and returns the raw connection.
 /// `remote` = "host:port"; `sni` (TLS name: wss / h2 / hq), `host` (HTTP Host: wss /
-/// h2) and `path` (wss / h2). `frag` splits the TLS hello (wss / h2). A transport outside
-/// `engine::TRANSPORTS` is refused.
+/// h2) and `path` (wss / h2). `frag` splits the TLS hello (wss / h2). `slot` = the number of the link in its
+/// tunnel. A transport outside `engine::TRANSPORTS` is refused.
 ///
 /// `hq` is QUIC under a masking layer (see `salamander.rs`); `h2` is WebSocket over HTTP/2 over
 /// TLS 1.3 (see `h2ws.rs`).
@@ -528,6 +558,7 @@ pub async fn dial(
     token: &str,
     frag: bool,
     gopt: super::game::GameOpts,
+    slot: u32,
 ) -> Res<Raw> {
     let (path, req_host, sni_name) = request_parts(remote, sni, host_header, path);
     match transport {
@@ -539,7 +570,10 @@ pub async fn dial(
         }
         "faketcp" => return super::faketcp::dial_faketcp(remote, token).await,
         "hq" => return super::hq::dial(remote, sni, token).await,
-        "h2" => return super::h2ws::dial(remote, &sni_name, &req_host, &path, frag).await,
+        "h2" => {
+            let udp = super::links::for_udp(slot);
+            return super::h2ws::dial(remote, &sni_name, &req_host, &path, frag, udp).await;
+        }
         "tcp" | "wss" => {}
         other => return Err(format!("unknown transport: {}", other).into()),
     }
@@ -1102,11 +1136,73 @@ mod link_tests {
             "t",
             false,
             Default::default(),
+            0,
         )
         .await;
         assert!(r.is_err());
         assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
         hold.abort();
+    }
+
+    /// 4.3: a record is built and sealed in one buffer: on the wire it is what it always was, the sealed length and
+    /// the sealed record, and the other end reads any number of them out of one read
+    #[tokio::test]
+    async fn records_on_a_stream_keep_their_form() {
+        let key = [7u8; 32];
+        let sizes = [0usize, 1, 18, 1400, 16 * 1024, MAX_RECORD - 2];
+        let record = |n: usize| (0..n).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+        for pad in [false, true] {
+            let (a, b) = tokio::io::duplex(1 << 20);
+            let a: BoxIo = Box::new(a);
+            let (mut tx, _) =
+                Raw::Stream(a).split(Cipher::new(&key, pad), Cipher::new(&[1; 32], pad));
+            for n in sizes {
+                tx.send(&record(n)).await.expect("send");
+            }
+            if !pad {
+                // read with the plain primitives, as every release before did
+                let aead = ChaCha20Poly1305::new(Key::from_slice(&key));
+                let mut b = b;
+                for (i, n) in sizes.iter().enumerate() {
+                    let nonce = |k: usize| {
+                        let mut x = [0u8; 12];
+                        x[..8].copy_from_slice(&(k as u64).to_le_bytes());
+                        x
+                    };
+                    let mut len = [0u8; 18];
+                    b.read_exact(&mut len).await.expect("length");
+                    let len = aead
+                        .decrypt(Nonce::from_slice(&nonce(2 * i)), &len[..])
+                        .expect("open");
+                    assert_eq!(len, (*n as u16).to_be_bytes());
+                    let mut body = vec![0u8; n + 16];
+                    b.read_exact(&mut body).await.expect("record");
+                    let body = aead
+                        .decrypt(Nonce::from_slice(&nonce(2 * i + 1)), &body[..])
+                        .expect("open");
+                    assert!(body == record(*n), "size {n}");
+                }
+                continue;
+            }
+            let b: BoxIo = Box::new(b);
+            let (_, mut rx) =
+                Raw::Stream(b).split(Cipher::new(&[1; 32], pad), Cipher::new(&key, pad));
+            for n in sizes {
+                assert!(rx.recv().await.expect("recv") == record(n), "size {n}");
+            }
+        }
+    }
+
+    /// 4.3: the kernel does not pile up what it cannot send yet (megabytes of a download in front of every ping)
+    #[tokio::test]
+    async fn a_link_keeps_little_unsent_in_the_kernel() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = l.local_addr().expect("addr").to_string();
+        let tcp = tcp_connect(&addr).await.expect("connect");
+        let set = socket2::SockRef::from(&tcp).tcp_notsent_lowat();
+        assert_eq!(set.expect("option"), NOT_SENT);
     }
 
     #[test]

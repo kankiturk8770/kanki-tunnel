@@ -2,18 +2,18 @@
 //!
 //! entry = the server users connect to (for example in Iran); exit = the server that reaches the
 //! targets (for example the VPN server abroad). In `reverse` mode the exit dials the entry, in
-//! `direct` mode the entry dials the exit. Links reconnect by themselves; a stalled link is
-//! dropped after 30 s and a new one is made.
+//! `direct` mode the entry dials the exit. Links reconnect by themselves; one that went silent is
+//! dropped after 20 s (UDP) or 30 s (TCP) and a new one is made.
 
 use super::link::{self, Res};
-use super::mux::{now_ms, Session, Shared};
+use super::links::{self, Link};
+use super::mux::{now_ms, Session, Shared, QUIET_MS};
+use super::users;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -84,6 +84,14 @@ impl Spec {
 }
 
 impl Spec {
+    /// Whether a tunnel that runs as this one is already what `other` asks for: only the name shown may differ
+    fn runs_as(&self, other: &Spec) -> bool {
+        let named = Spec {
+            name: other.name.clone(),
+            ..self.clone()
+        };
+        named == *other
+    }
     pub fn listens(&self) -> bool {
         (self.role == "entry" && self.mode != "direct")
             || (self.role == "exit" && self.mode == "direct")
@@ -184,65 +192,50 @@ pub struct Status {
     pub lanes: usize,
 }
 
-struct State {
+pub(super) struct State {
     sessions: Mutex<Vec<Arc<Session>>>,
     /// 3.85: the tunnel was stopped: a link that finishes its handshake afterwards is closed at once, not kept
     /// (it lived on with nobody to use or close it)
     stopped: AtomicBool,
     /// what the listening side's listener runs on (4.2: `stop` waits until its port is free)
     door: Mutex<Option<link::Bag>>,
-    shared: Arc<Shared>,
+    pub(super) shared: Arc<Shared>,
     error: Mutex<String>,
-    rr: AtomicUsize,
-    next_udp: AtomicU32,
+    /// counts the user TCP connections, so they take turns on the links
+    pub(super) rr: AtomicUsize,
+    /// numbers the user UDP flows
+    pub(super) next_udp: AtomicU32,
     probe: Mutex<Option<serde_json::Value>>,
     quality: Mutex<Option<serde_json::Value>>,
-    /// when the last user TCP connection / UDP packet came in (ms): the lanes below
-    last_tcp: AtomicU64,
-    last_udp: AtomicU64,
+    /// when the last user TCP connection / UDP packet came in (ms): `split`
+    pub(super) last_tcp: AtomicU64,
+    pub(super) last_udp: AtomicU64,
 }
 
-/// How long a lane split stays after the last TCP connection or UDP packet. Long, so the split does
-/// not flap: every change moves a UDP flow to another link once, and the exit then sends it from a
-/// new port (WireGuard, AmneziaWG and QUIC follow that by themselves, but once is enough).
+/// How long UDP and TCP keep links of their own (`links.rs`) after the last TCP connection or UDP packet. Long, so it
+/// does not flap: every change moves UDP flows to another link.
 const LANE_HOLD_MS: u64 = 10 * 60_000;
 
-/// Which live link (index into `len` links) carries a connection. With two or more links and both
-/// kinds of traffic going, UDP (games, WireGuard, AmneziaWG) gets the first half of the
-/// links and TCP (Xray, downloads) the rest: a big TCP download then never sits in the same ordered
-/// link as game packets, so a game packet never waits for a lost download packet to be sent again.
-/// Otherwise each kind uses every link.
-pub(crate) fn lane(len: usize, key: usize, udp: bool, split: bool) -> usize {
-    if len < 2 || !split {
-        return key % len.max(1);
-    }
-    let u = len.div_ceil(2);
-    if udp {
-        key % u
-    } else {
-        u + key % (len - u)
-    }
-}
-
-/// The links that take traffic: the ones heard from a moment ago; when none was, every one still held to be alive
-/// (a short outage of the whole line)
-fn good_links(v: &[Arc<Session>]) -> Vec<&Arc<Session>> {
-    let alive = || v.iter().filter(|s| s.is_alive());
-    let fresh: Vec<&Arc<Session>> = alive()
-        .filter(|s| s.quiet_ms() < super::mux::QUIET_MS)
-        .collect();
-    if fresh.is_empty() {
-        alive().collect()
-    } else {
-        fresh
-    }
-}
-
 impl State {
-    fn set_err(&self, e: impl ToString) {
+    pub(super) fn new(shared: Arc<Shared>) -> State {
+        State {
+            sessions: Mutex::new(vec![]),
+            stopped: AtomicBool::new(false),
+            door: Mutex::new(None),
+            shared,
+            error: Mutex::new(String::new()),
+            rr: AtomicUsize::new(0),
+            next_udp: AtomicU32::new(1),
+            probe: Mutex::new(None),
+            quality: Mutex::new(None),
+            last_tcp: AtomicU64::new(0),
+            last_udp: AtomicU64::new(0),
+        }
+    }
+    pub(super) fn set_err(&self, e: impl ToString) {
         *self.error.lock().unwrap_or_else(|e| e.into_inner()) = e.to_string();
     }
-    fn add(&self, s: Arc<Session>) {
+    pub(super) fn add(&self, s: Arc<Session>) {
         let mut v = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         // checked under the same lock `stop` drains under: either it is drained, or it is never kept; the other
         // end counts it as up already, so it hears that this one is going
@@ -251,6 +244,9 @@ impl State {
             tokio::spawn(async move { s.bye().await });
             return;
         }
+        v.retain(|s| s.is_alive());
+        let taken: Vec<u32> = v.iter().map(|s| s.number()).collect();
+        s.set_place(links::free_number(&taken));
         v.push(s);
         drop(v);
         self.error.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -271,16 +267,25 @@ impl State {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|s| s.is_alive());
     }
-    fn pick(&self, key: usize) -> Option<Arc<Session>> {
-        let v = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let good = good_links(&v);
-        if good.is_empty() {
-            return None;
-        }
-        Some(good[key % good.len()].clone())
+    /// The link for `key` (`links::choose`), among the ones that live
+    fn choose(&self, key: usize, udp: bool, split: bool) -> Option<Arc<Session>> {
+        let now = now_ms();
+        let mut v = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        v.retain(|s| s.is_alive());
+        let links: Vec<Link> = v
+            .iter()
+            .map(|s| Link {
+                number: s.number(),
+                fresh: s.quiet_at(now) < QUIET_MS,
+            })
+            .collect();
+        links::choose(&links, key as u64, udp, split).map(|i| v[i].clone())
     }
-    /// `pick` with the UDP / TCP lanes (see `lane`)
-    fn pick_lane(&self, key: usize, udp: bool) -> Option<Arc<Session>> {
+    fn pick(&self, key: usize) -> Option<Arc<Session>> {
+        self.choose(key, false, false)
+    }
+    /// `pick` for a user's UDP flow or TCP connection
+    pub(super) fn pick_lane(&self, key: usize, udp: bool) -> Option<Arc<Session>> {
         let now = now_ms();
         let recent = |t: &AtomicU64| now.saturating_sub(t.load(Ordering::Relaxed)) < LANE_HOLD_MS;
         let split = if udp {
@@ -288,14 +293,9 @@ impl State {
         } else {
             recent(&self.last_udp)
         };
-        let v = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let good = good_links(&v);
-        if good.is_empty() {
-            return None;
-        }
-        Some(good[lane(good.len(), key, udp, split)].clone())
+        self.choose(key, udp, split)
     }
-    async fn wait_pick(&self, key: usize) -> Option<Arc<Session>> {
+    pub(super) async fn wait_pick(&self, key: usize) -> Option<Arc<Session>> {
         for _ in 0..40 {
             if let Some(s) = self.pick_lane(key, false) {
                 return Some(s);
@@ -327,19 +327,7 @@ impl Running {
             }
             *shared.allowed.lock().unwrap_or_else(|e| e.into_inner()) = allow;
         }
-        let state = Arc::new(State {
-            sessions: Mutex::new(vec![]),
-            stopped: AtomicBool::new(false),
-            door: Mutex::new(None),
-            shared,
-            error: Mutex::new(String::new()),
-            rr: AtomicUsize::new(0),
-            next_udp: AtomicU32::new(1),
-            probe: Mutex::new(None),
-            quality: Mutex::new(None),
-            last_tcp: AtomicU64::new(0),
-            last_udp: AtomicU64::new(0),
-        });
+        let state = Arc::new(State::new(shared));
         let mut tasks = vec![];
         if spec.transport == "baseline" {
             // raw network ping, no tunnel: the entry pings the exit directly (ICMP). Fully isolated
@@ -362,7 +350,7 @@ impl Running {
         if spec.role == "entry" {
             let host = spec.target_host();
             for (a, b) in parse_ports(&spec.tcp) {
-                tasks.push(tokio::spawn(user_tcp(
+                tasks.push(tokio::spawn(users::tcp(
                     spec.bind_host(),
                     a,
                     host_port(&host, b),
@@ -370,7 +358,7 @@ impl Running {
                 )));
             }
             for (a, b) in parse_ports(&spec.udp) {
-                tasks.push(tokio::spawn(user_udp(
+                tasks.push(tokio::spawn(users::udp(
                     spec.bind_host(),
                     a,
                     host_port(&host, b),
@@ -427,12 +415,7 @@ impl Running {
                 s.kill();
             }
         }
-        self.state
-            .shared
-            .udp_back
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.state.shared.end();
         for t in self.tasks {
             if let Err(e) = t.await {
                 if !e.is_cancelled() {
@@ -479,7 +462,7 @@ impl Running {
             rx_bytes: sh.rx_bytes.load(Ordering::Relaxed),
             tx_bytes: sh.tx_bytes.load(Ordering::Relaxed),
             streams: sh.streams.load(Ordering::Relaxed),
-            udp_flows: sh.udp_back.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            udp_flows: sh.udp_back.read().unwrap_or_else(|e| e.into_inner()).len(),
             error: self
                 .state
                 .error
@@ -506,22 +489,23 @@ impl Running {
     }
 }
 
-/// `hs_permit`: on the listening side, one of the limited places for handshakes in progress; it is
+/// `slot`: on the dialing side, the number of the link. `hs_permit`: on the listening side, one of the limited places for handshakes in progress; it is
 /// given back as soon as the handshake is over (a link that lives on does not hold it).
 async fn run_link(
     spec: &Spec,
     state: &Arc<State>,
     raw: link::Raw,
-    client: bool,
+    slot: Option<u32>,
     hs_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Res<()> {
     let port = raw.port();
-    let hs = link::handshake(raw, &spec.token, client, spec.padded()).await;
+    let hs = link::handshake(raw, &spec.token, slot.is_some(), spec.padded()).await;
     drop(hs_permit);
     let (tx, rx, keys) = hs?;
-    // the `game` transport's datagram lane: UDP that never waits behind the ordered stream
+    // a UDP transport's datagram lane: UDP that never waits behind the ordered stream
     let lane = port.map(|p| super::dgram::Lane::new(p, &keys));
-    let s = Session::start_with(tx, rx, spec.role == "entry", state.shared.clone(), lane);
+    let entry = spec.role == "entry";
+    let s = Session::start_with(tx, rx, entry, state.shared.clone(), lane, slot);
     state.add(s.clone());
     s.closed().await;
     state.drop_dead();
@@ -582,7 +566,7 @@ async fn accept_loop(spec: &Arc<Spec>, state: &Arc<State>, hs_slots: &Arc<tokio:
         };
         let (spec, state) = (spec.clone(), state.clone());
         tokio::spawn(async move {
-            if let Err(e) = run_link(&spec, &state, raw, false, Some(permit)).await {
+            if let Err(e) = run_link(&spec, &state, raw, None, Some(permit)).await {
                 // wrong tokens from scanners are not worth showing; real failures are
                 let m = e.to_string();
                 if !m.contains("bad record")
@@ -644,10 +628,11 @@ async fn dial_loop(spec: Spec, state: Arc<State>, n: u32) {
             &spec.token,
             spec.frag,
             spec.game_opts(),
+            n,
         )
         .await
         {
-            Ok(raw) => match run_link(&spec, &state, raw, true, None).await {
+            Ok(raw) => match run_link(&spec, &state, raw, Some(n), None).await {
                 Ok(()) => {}
                 Err(e) => state.set_err(e),
             },
@@ -661,144 +646,6 @@ async fn dial_loop(spec: Spec, state: Arc<State>, n: u32) {
         }
         tokio::time::sleep(Duration::from_secs(wait)).await;
         wait = (wait * 2).min(10);
-    }
-}
-
-/// Most user TCP connections one port carries at the same time (3.85: a flood of connections waited for a link
-/// with no limit, each a task and a socket)
-const MAX_USER_TCP: usize = 4096;
-
-async fn user_tcp(bind: String, port: u16, target: String, state: Arc<State>) {
-    let addr = host_port(&bind, port);
-    let l = loop {
-        match TcpListener::bind(&addr).await {
-            Ok(l) => break l,
-            Err(e) => {
-                state.set_err(format!("TCP port {} is busy: {}", port, e));
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-        }
-    };
-    let target = Arc::new(target);
-    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_USER_TCP));
-    loop {
-        // a free place first: past the limit, new connections wait in the kernel's backlog
-        let Ok(slot) = slots.clone().acquire_owned().await else {
-            return;
-        };
-        let Ok((user, _)) = l.accept().await else {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            continue;
-        };
-        if let Err(e) = user.set_nodelay(true) {
-            // the connection is already gone
-            state.set_err(format!("TCP port {}: {}", port, e));
-            continue;
-        }
-        let (state, target) = (state.clone(), target.clone());
-        tokio::spawn(async move {
-            let _slot = slot;
-            let key = state.rr.fetch_add(1, Ordering::Relaxed);
-            state.last_tcp.store(now_ms(), Ordering::Relaxed);
-            if let Some(s) = state.wait_pick(key).await {
-                s.open_tcp(user, &target).await;
-            }
-        });
-    }
-}
-
-/// Most UDP flows one user-facing port keeps at the same time; a flood past this evicts the
-/// idlest flows instead of growing without bounds (see below)
-const MAX_UDP_FLOWS: usize = 8192;
-
-async fn user_udp(bind: String, port: u16, target: String, state: Arc<State>) {
-    let addr = host_port(&bind, port);
-    let sock = loop {
-        match UdpSocket::bind(&addr).await {
-            Ok(s) => {
-                crate::sys::deep_buffers(&s);
-                break Arc::new(s);
-            }
-            Err(e) => {
-                state.set_err(format!("UDP port {} is busy: {}", port, e));
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-        }
-    };
-    let mut flows: HashMap<SocketAddr, (u32, u64)> = HashMap::new();
-    let mut buf = vec![0u8; 65536];
-    // 3.85: idle flows go once a minute even when nothing comes in (before, only the next packet cleaned up)
-    let mut clean = tokio::time::interval(Duration::from_secs(60));
-    clean.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut errors = 0u32;
-    loop {
-        let got = tokio::select! {
-            r = sock.recv_from(&mut buf) => r,
-            _ = clean.tick() => {
-                let now = now_ms();
-                let old: Vec<(SocketAddr, u32)> = flows.iter().filter(|(_, f)| now.saturating_sub(f.1) > 180_000).map(|(a, f)| (*a, f.0)).collect();
-                let mut back = state.shared.udp_back.lock().unwrap_or_else(|e| e.into_inner());
-                for (a, id) in old {
-                    flows.remove(&a);
-                    back.remove(&id);
-                }
-                continue;
-            }
-        };
-        let (n, from) = match got {
-            Ok(x) => {
-                errors = 0;
-                x
-            }
-            Err(e) => {
-                // an ICMP error of an earlier send comes back here: wait a little longer each time, never spin
-                errors = errors.saturating_add(1);
-                if errors == 1 {
-                    state.set_err(format!("UDP port {}: {}", port, e));
-                }
-                tokio::time::sleep(Duration::from_millis((10u64 << errors.min(6)).min(500))).await;
-                continue;
-            }
-        };
-        let now = now_ms();
-        let id = match flows.get_mut(&from) {
-            Some(f) => {
-                f.1 = now;
-                f.0
-            }
-            None => {
-                // a UDP flood from many forged sources would otherwise open a flow (and on the
-                // exit, a socket) per source until fds and memory run out: cap the table and
-                // evict the idlest eighth when it is full (in a batch, so a flood does not cost
-                // a scan of the whole table per packet)
-                if flows.len() >= MAX_UDP_FLOWS {
-                    let mut back = state
-                        .shared
-                        .udp_back
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    for a in super::mux::oldest_eighth(flows.iter().map(|(a, f)| (*a, f.1))) {
-                        if let Some((fid, _)) = flows.remove(&a) {
-                            back.remove(&fid);
-                        }
-                    }
-                }
-                let id = state.next_udp.fetch_add(1, Ordering::Relaxed);
-                flows.insert(from, (id, now));
-                id
-            }
-        };
-        state
-            .shared
-            .udp_back
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, (sock.clone(), from, now));
-        // one flow stays on one link, so its packets keep their order
-        state.last_udp.store(now, Ordering::Relaxed);
-        if let Some(s) = state.pick_lane(id as usize, true) {
-            s.send_udp(id, &target, &buf[..n]).await;
-        }
     }
 }
 
@@ -837,7 +684,6 @@ fn baseline_ping(host: &str) -> serde_json::Value {
     {
         return json!({"done": true, "failed": true, "baseline": true, "error": "the exit server has no address set"});
     }
-    let v6 = host.contains(':');
     let out = match std::process::Command::new("ping")
         .args(["-n", "-c", "6", "-w", "10", "--", host])
         .output()
@@ -850,36 +696,23 @@ fn baseline_ping(host: &str) -> serde_json::Value {
     let text = String::from_utf8_lossy(&out.stdout);
     match parse_ping(&text) {
         Some((ms, loss)) => {
-            // the largest packet that passes the route whole (DF set): a tunnel that sends bigger ones is cut
-            // where nothing tells it so, and then only small packets (ping, the handshake) get through
-            let mtu = path_mtu(v6, |payload| {
-                let n = payload.to_string();
-                std::process::Command::new("ping")
-                    .args([
-                        "-n",
-                        "-M",
-                        "do",
-                        "-s",
-                        n.as_str(),
-                        "-c",
-                        "2",
-                        "-w",
-                        "3",
-                        "--",
-                        host,
-                    ])
-                    .output()
-                    .map(|o| {
-                        parse_ping(&String::from_utf8_lossy(&o.stdout))
-                            .is_some_and(|(_, l)| l < 100.0)
-                    })
-                    .unwrap_or(false)
-            });
+            let mtu = route_mtu(host);
             json!({"done": true, "baseline": true, "ping_ms": (ms * 10.0).round() / 10.0, "loss": loss, "path_mtu": mtu})
         }
         None => json!({"done": true, "failed": true, "baseline": true,
             "error": "the exit did not answer ICMP (ping may be blocked between the two servers)"}),
     }
+}
+
+/// The largest packet that passes the route to `host` whole (`path_mtu`, asked with ping): a tunnel that sends bigger
+/// ones is cut where nothing tells it so, and then only small packets (ping, the handshake) get through. `host` is an
+/// address or a name already checked (`baseline_ping`). None: ICMP does not pass
+pub(super) fn route_mtu(host: &str) -> Option<u16> {
+    path_mtu(host.contains(':'), |payload| {
+        let n = payload.to_string();
+        let args = ["-n", "-M", "do", "-s", &n, "-c", "2", "-w", "3", "--", host];
+        parse_ping(&super::sys::run("ping", &args, 5).1).is_some_and(|(_, l)| l < 100.0)
+    })
 }
 
 /// The route's MTU (IP packet bytes) from ICMP payloads that pass with "don't fragment": 1500 when a full
@@ -1006,6 +839,8 @@ impl Default for Manager {
 }
 
 impl Manager {
+    /// Makes the running tunnels those of `specs`: a new one starts, one that is gone stops, one that changed starts
+    /// again. A new name alone changes nothing for the users on it.
     pub async fn apply(&self, specs: Vec<Spec>) {
         // AmneziaWG interfaces are not engine links: they are handed to the awg worker
         let (aw, specs): (Vec<Spec>, Vec<Spec>) = specs.into_iter().partition(|s| s.awg.is_some());
@@ -1015,13 +850,14 @@ impl Manager {
         let mut run = self.running.lock().await;
         let keys: Vec<String> = run.keys().cloned().collect();
         for k in keys {
-            let keep = specs
-                .iter()
-                .any(|s| s.id == k && run.get(&k).map(|r| &r.spec == s).unwrap_or(false));
-            if !keep {
-                if let Some(r) = run.remove(&k) {
-                    eprintln!("tunnel {}: stopped", k);
-                    r.stop().await;
+            let wanted = specs.iter().find(|s| s.id == k);
+            match (run.get_mut(&k), wanted) {
+                (Some(r), Some(s)) if r.spec.runs_as(s) => r.spec.name.clone_from(&s.name),
+                _ => {
+                    if let Some(r) = run.remove(&k) {
+                        eprintln!("tunnel {}: stopped", k);
+                        r.stop().await;
+                    }
                 }
             }
         }

@@ -172,6 +172,8 @@ impl AsyncUdpSocket for MaskedSocket {
 
 // ------------------------------------------------------------------ QUIC over the masked socket
 
+const MB: u32 = 1024 * 1024;
+
 fn transport() -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
     // keep NAT mappings alive and notice a dead path quickly
@@ -179,10 +181,15 @@ fn transport() -> Arc<TransportConfig> {
     t.max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(
         30_000,
     ))));
-    // big flow-control windows so a fast burst on one stream is not stalled
-    t.stream_receive_window((8u32 * 1024 * 1024).into());
-    t.receive_window((32u32 * 1024 * 1024).into());
-    t.send_window(32 * 1024 * 1024);
+    // room for 200 Mbit/s at 150 ms (3.75 MB under way) and no more: what is past that only waits, and with 32 MB a
+    // slower line had seconds of it in front of every new connection
+    t.stream_receive_window((4u32 * MB).into());
+    t.receive_window((8u32 * MB).into());
+    t.send_window(8 * u64::from(MB));
+    // the datagram lane: a burst that comes in is held for the reader, one that goes out waits 20 ms at 200 Mbit/s at
+    // most (the oldest goes first: a late game packet is worth nothing)
+    t.datagram_receive_buffer_size(Some(2 * MB as usize));
+    t.datagram_send_buffer_size(MB as usize / 2);
     t.max_concurrent_bidi_streams(16u32.into());
     t.max_concurrent_uni_streams(0u32.into());
     // the mask adds bytes to every datagram: stay at the minimum QUIC packet size, never probe
