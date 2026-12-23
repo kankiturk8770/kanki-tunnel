@@ -43,7 +43,7 @@ Agents: `POST /v1/enroll` (join token, once) and `POST /v1/agent/sync`, signed w
 
 ```bash
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
-sudo -E cargo test the_raw_socket_sees_only_its_port -- --ignored
+sudo -E cargo test tunnel::ft_ -- --ignored --test-threads 1
 shellcheck install.sh
 # every transport for real, on a throwaway machine only (see the file's first lines)
 sudo KANKI_LIVE_TEST=1 PART=udp python3 scripts/tunnels_live.py target/release/kanki-tunnel

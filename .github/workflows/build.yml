@@ -63,10 +63,10 @@ jobs:
         run: cargo test
 
       # the runner is not root: the raw-socket tests are built as this user and run under sudo
-      - name: Tests that need root (raw sockets)
+      - name: Tests that need root (raw sockets, firewall rules)
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-        run: cargo test the_raw_socket_sees_only_its_port -- --ignored
+        run: cargo test tunnel::ft_ -- --ignored --test-threads 1
 
       - name: Build
         run: cargo build --release --locked

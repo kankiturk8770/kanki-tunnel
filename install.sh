@@ -70,8 +70,11 @@ tune_net(){
     net.ipv4.udp_rmem_min=16384 \
     net.ipv4.udp_wmem_min=16384 \
     net.netfilter.nf_conntrack_max=1048576 > "$tmp"
-  # only what this kernel takes (no IPv6, no fq or no BBR is not an error): each one is tried first
-  for k in net.ipv6.conf.all.forwarding=1 net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr; do
+  # only what this kernel takes (no IPv6, no fq or no BBR is not an error): each one is tried first.
+  # slow_start_after_idle: a tunnel's TCP link that was quiet for a moment keeps its speed. mtu_probing: a TCP
+  # connection whose route drops "packet too big" finds the size that passes instead of hanging
+  for k in net.ipv6.conf.all.forwarding=1 net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr \
+    net.ipv4.tcp_slow_start_after_idle=0 net.ipv4.tcp_mtu_probing=1; do
     if sysctl -q -w "$k" >/dev/null; then
       echo "$k" >> "$tmp"
     else
@@ -332,6 +335,10 @@ cmd_update() {
   [[ -f "$BIN" ]] || die "nothing is installed yet"
   place_program
   shared_dirs
+  # a server set up by an older release gets the settings of this one too (the controller alone needs none)
+  if [[ -f "${UNIT_DIR}/${AGENT_UNIT}" ]]; then
+    tune_net
+  fi
   restart_running
 }
 

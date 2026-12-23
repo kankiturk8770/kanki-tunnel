@@ -1,5 +1,13 @@
 # STATE
 
+## 4.3.0 — VPN packets on the datagram lane, no ping behind downloads
+- `dgram.rs`: UDP packets of 1100–2048 bytes (WireGuard, AmneziaWG, Hysteria2) go in 2–3 pieces on the datagram lane instead of the ordered stream; agreed with a version in `DGOK`, an older end gets them on the stream as before. A full lane drops, it never spills onto the stream. Every packet goes once (`Port::pair`); a second copy only with `dup` on `game`.
+- `outbox.rs`: three queues per link, control before UDP before TCP data (256 frames, 4 MB at most). `users.rs` never waits for a link; `exit_udp.rs`: the exit's socket of a UDP flow belongs to the tunnel, so a flow that moves to another link keeps its source port. `links.rs`: flows choose their link by rendezvous hashing, only those of a lost link move. New mux frame `SLOT` (13): a link that comes back replaces its dead predecessor at once.
+- `kcp.rs`: one KCP setting for kcp/game/faketcp (window 512, `resend` 3; congestion control stays off, with it a 3 % line carried 0.4 Mbit/s). `peers.rs`: one client table for the three relays (cap for clients that never answered, a new link from the same address starts fresh).
+- `game.rs`/`game_code.rs`: no DSCP mark, KCP is never starved by the lane, few repairs for lone packets, loss counted without phantom losses. `faketcp` (`ft_wire.rs`, `ft_rules.rs`): its segments skip conntrack (raw table, with ACCEPT rules of their own), the ack never goes back. `h2`: UDP links have connections of their own. TCP links: `TCP_NOTSENT_LOWAT`.
+- `awg`: default MTU 1360 (wrapped 1280), TCP MSS clamped both ways, loose `rp_filter` for `src_routes`. `kfwd`: GRE MTU from the measured route (1420 until known), `local` address, jumps moved in one step. Both: an `iptables` that could not be asked is no reason to rebuild anything.
+- A changed name no longer restarts a tunnel. `install.sh update` applies the network settings too (+ `tcp_slow_start_after_idle`, `tcp_mtu_probing`). `tunnels_live.py`: 160/1350/1452 B packets, clean and with 3 % loss, idle and during downloads, and a route of 1420.
+
 ## 4.2.0 — a changed tunnel comes back at once
 - `Running::stop` returns when the tunnel's own port is really free (`link::Held`/`Gone`/`Bag::close`: whoever holds the socket, a pump or QUIC's driver, has let go). A tunnel whose settings changed sometimes found its own port taken and stood still for 3 s.
 - `h2`: the HTTP/2 connections of a stopped tunnel end with it (`serve_h2` watches its listener). They stayed, and the other end hung its new links on them: a changed h2 tunnel was away for up to 20 s.

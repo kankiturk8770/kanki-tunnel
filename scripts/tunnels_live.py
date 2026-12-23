@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -39,7 +40,10 @@ IR_USER, IR_NET, EX_NET = "172.31.1.2", "172.31.2.1", "172.31.2.2"
 CTL = f"https://{EX_NET}:7443"
 TCP_PORT, UDP_PORT = 5001, 5002
 DELAY_MS = 30
-WG_PACKET = 1452
+# a game's packet; Hysteria2 and WireGuard full of data, as the VPN cores send them
+SMALL, QUIC_PACKET, WG_PACKET = 160, 1350, 1452
+SIZES = (SMALL, QUIC_PACKET, WG_PACKET)
+LOSS = 3
 BLOCK = hashlib.sha256(b"kanki").digest() * 2048
 
 passed: list[str] = []
@@ -215,8 +219,8 @@ def many_job(host: str, port: int, conns: int) -> dict[str, Any]:
     return {"ok": all(out), "good": sum(out), "secs": round(time.monotonic() - t0, 2)}
 
 
-def busy_job(host: str, tcp: int, udp: int, secs: int) -> dict[str, Any]:
-    """A game's packets while another user downloads as fast as the line gives"""
+def mix_job(host: str, tcp: int, udp: int, count: int, downloads: int) -> dict[str, Any]:
+    """`count` UDP packets of each size, 10 ms apart, while `downloads` other users take what the line gives"""
     stop = threading.Event()
     got = [0]
 
@@ -234,16 +238,27 @@ def busy_job(host: str, tcp: int, udp: int, secs: int) -> dict[str, Any]:
             except OSError:
                 time.sleep(0.2)
 
-    ts = [threading.Thread(target=load) for _ in range(2)]
+    udps: dict[str, Any] = {}
+
+    def measure(size: int) -> None:
+        udps[str(size)] = udp_job(host, udp, count, size, 10)
+
+    ts = [threading.Thread(target=load) for _ in range(downloads)]
     for t in ts:
         t.start()
-    time.sleep(2)
-    r = udp_job(host, udp, secs * 50, 120, 20)
+    if downloads:
+        time.sleep(2)
+    ms = [threading.Thread(target=measure, args=(n,)) for n in SIZES]
+    t0, before = time.monotonic(), got[0]
+    for t in ms:
+        t.start()
+    for t in ms:
+        t.join()
+    mbit = round((got[0] - before) * 8 / (time.monotonic() - t0) / 1e6, 1)
     stop.set()
     for t in ts:
         t.join()
-    r["mbit"] = round(got[0] * 8 / (secs + 3.5) / 1e6, 1)
-    return r
+    return {"udp": udps, "mbit": mbit}
 
 
 def helper(args: list[Any], timeout: int = 180) -> dict[str, Any]:
@@ -253,7 +268,7 @@ def helper(args: list[Any], timeout: int = 180) -> dict[str, Any]:
     return r
 
 
-JOBS: dict[str, Callable[..., dict[str, Any]]] = {"tcp": tcp_job, "udp": udp_job, "many": many_job, "busy": busy_job}
+JOBS: dict[str, Callable[..., dict[str, Any]]] = {"tcp": tcp_job, "udp": udp_job, "many": many_job, "mix": mix_job}
 
 
 # ---------------------------------------------------------------- the machine
@@ -261,6 +276,14 @@ def line(loss: float, rate: str = "200mbit") -> None:
     """Delay, loss and speed of the line between the two servers, both ways"""
     for n, dev in ((IR, "wan"), (EX, "wan")):
         ns(n, ["tc", "qdisc", "replace", "dev", dev, "root", "netem", "limit", "20000", "delay", f"{DELAY_MS}ms", "loss", f"{loss}%", "rate", rate])
+
+
+def narrow(size: int | None) -> None:
+    """A route that drops every packet bigger than `size` without a word to the sender, both ways (None: a whole one)"""
+    for n in (IR, EX):
+        ns(n, ["iptables", "-t", "raw", "-F", "PREROUTING"])
+        if size:
+            ns(n, ["iptables", "-t", "raw", "-A", "PREROUTING", "-i", "wan", "-m", "length", "--length", f"{size + 1}:65535", "-j", "DROP"])
 
 
 def cut(on: bool) -> None:
@@ -281,7 +304,9 @@ def network() -> None:
     ns(US, ["ip", "route", "add", "default", "via", IR_USER])
     run(["modprobe", "tcp_bbr"])
     for n in (IR, EX):
-        ns(n, ["sysctl", "-q", "-w", "net.ipv4.tcp_congestion_control=bbr"])
+        # as install.sh sets a server
+        for k in ("tcp_congestion_control=bbr", "tcp_slow_start_after_idle=0", "tcp_mtu_probing=1"):
+            ns(n, ["sysctl", "-q", "-w", f"net.ipv4.{k}"])
         # the firewall of a server, as ufw makes it: closed, invalid packets dropped, answers let in
         for r in (["-P", "FORWARD", "DROP"], ["-A", "INPUT", "-i", "lo", "-j", "ACCEPT"], ["-A", "INPUT", "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"],
                   ["-A", "INPUT", "-m", "conntrack", "--ctstate", "INVALID", "-j", "DROP"], ["-A", "INPUT", "-p", "icmp", "-j", "ACCEPT"], ["-N", "WANT"], ["-A", "INPUT", "-j", "WANT"],
@@ -413,8 +438,36 @@ CASES: list[tuple[str, dict[str, Any]]] = [
     ("gre", {"kind": "fwd", "mode": "direct", "fwd": {"mode": "gre"}, "tcp": [f"6001:{TCP_PORT}"], "udp": [f"6002:{UDP_PORT}"]}),
 ]
 
-# what the kernel carries has no lane of its own and nothing that sends a lost packet again
-KERNEL = ("awg direct", "awg reverse", "nat", "gre")
+# what sends or repairs a lost UDP packet: TCP inside, and the game transport's own repairs or second copy
+REPAIRED = ("tcp", "wss", "h2", "game")
+# what carries UDP inside TCP: a lost segment holds everything behind it
+ORDERED = ("tcp", "wss", "h2")
+
+
+def pieces(name: str, size: int) -> int:
+    """How many packets one UDP packet of the user is on the line between the servers"""
+    whole = size + 28
+    if name.startswith("awg inside"):
+        # cut at the link's 1280, and the bigger part goes in two pieces on the lane
+        return 3 if whole > 1280 else 1
+    if name.startswith("awg"):
+        return 2 if whole > 1360 else 1
+    if name == "gre":
+        return 2 if whole > 1476 else 1
+    if name == "nat":
+        return 1
+    return 2 if size > 1000 else 1
+
+
+def udp_checks(what: str, name: str, got: dict[str, Any], count: int, loss: float, p99: float) -> None:
+    """UDP of every size: no more lost than the line itself takes from it there and back (four standard deviations of
+    room for chance, and a little for the first packets), and the slowest one in a hundred still in time"""
+    for size in SIZES:
+        g = got[str(size)]
+        gone = 0.01 if name.startswith(REPAIRED) else 1 - (1 - loss / 100) ** (2 * pieces(name, size))
+        limit = 100 * (gone + 4 * math.sqrt(gone * (1 - gone) / count)) + 1
+        good = g["loss"] <= limit and g["ping"] is not None and g["p99"] <= p99
+        check(f"{name}: {size} B packets {what}", good, f"{json.dumps(g)}, may be {limit:.1f}% and {p99:.0f} ms")
 
 
 def carries() -> bool:
@@ -445,12 +498,16 @@ def leftovers(tid: str) -> str:
     return "; ".join(out)
 
 
+def both_ends(got: dict[str, Any]) -> str:
+    """For the table: loss and p99 of the smallest and of the biggest packets"""
+    return " / ".join(f"{got[str(n)]['loss']}% {got[str(n)].get('p99', '-')} ms" for n in (SMALL, WG_PACKET))
+
+
 def one_case(name: str, spec: dict[str, Any], deep: bool) -> None:
     print(f"\n== {name}", flush=True)
     line(0)
     row: dict[str, Any] = {"name": name}
     rows.append(row)
-    kernel = name.startswith(KERNEL)
     code, t = api.call("POST", "/v1/tunnels", {"name": name[:60], "entry": "ir", "exit": "ex", **spec})
     if not check(f"{name}: made", code == 201, "" if code == 201 else str(t)):
         return
@@ -481,23 +538,28 @@ def one_case(name: str, spec: dict[str, Any], deep: bool) -> None:
         check(f"{name}: a 10 MB upload is whole", u["ok"], f"{u['mbit']} Mbit/s")
         m = helper(["many", IR_USER, 6001, 60])
         check(f"{name}: 60 connections at once", m["ok"], f"{m['good']}/60 in {m['secs']} s")
-        g = helper(["udp", IR_USER, 6002, 300, 160, 10])
+        g = helper(["udp", IR_USER, 6002, 300, SMALL, 10])
         w = helper(["udp", IR_USER, 6002, 200, WG_PACKET, 5])
         row.update(ping=g["ping"], jit=g.get("jit"), wg_loss=w["loss"])
         check(f"{name}: small packets", g["loss"] <= 1 and g["ping"] is not None and g["ping"] <= 2 * DELAY_MS + 8, json.dumps(g))
-        check(f"{name}: WireGuard-sized packets", w["loss"] <= 2, json.dumps(w))
-        # a game while others download
-        b = helper(["busy", IR_USER, 6001, 6002, 6])
-        row.update(busy_ping=b.get("p99"), busy_loss=b["loss"], busy_mbit=b["mbit"])
-        check(f"{name}: small packets during a download", b["loss"] <= 5 and (b.get("p99") or 9999) < 700, json.dumps(b))
+        check(f"{name}: WireGuard-sized packets", w["loss"] <= 2 and w["ping"] is not None and w["ping"] <= 2 * DELAY_MS + 8, json.dumps(w))
+        # a game and a VPN while others download
+        ordered = name.startswith(ORDERED)
+        b = helper(["mix", IR_USER, 6001, 6002, 600, 2])
+        row.update(busy=both_ends(b["udp"]), busy_mbit=b["mbit"])
+        udp_checks("during a download", name, b["udp"], 600, 0, 700 if ordered else 200)
         # a bad line
-        line(3)
+        line(LOSS)
         time.sleep(1)
         d = helper(["tcp", IR_USER, 6001, "G", 8_000_000, 120])
-        g = helper(["udp", IR_USER, 6002, 400, 160, 10])
-        row.update(down3=d["mbit"], loss3=g["loss"], ping3=g.get("p99"))
-        check(f"{name}: a download over a line that loses 3%", d["ok"], f"{d['mbit']} Mbit/s")
-        check(f"{name}: small packets over that line", g["loss"] <= (12 if kernel else 4), json.dumps(g))
+        m = helper(["mix", IR_USER, 6001, 6002, 500, 0])
+        row.update(down3=d["mbit"], lossy=both_ends(m["udp"]))
+        check(f"{name}: a download over a line that loses {LOSS}%", d["ok"], f"{d['mbit']} Mbit/s")
+        udp_checks("over that line", name, m["udp"], 500, LOSS, 700 if ordered else 120)
+        if not ordered:
+            b = helper(["mix", IR_USER, 6001, 6002, 600, 2])
+            row.update(lossy_busy=both_ends(b["udp"]))
+            udp_checks("over that line during a download", name, b["udp"], 600, LOSS, 200)
         line(0)
     if ok and deep:
         # each end restarts, the controller is away, the line is cut
@@ -559,6 +621,33 @@ def self_healing() -> None:
         api.must("DELETE", f"/v1/tunnels/{t['id']}")
         left, _ = wait(lambda: not leftovers(t["id"]), 30, 1)
         check(f"{name}: leaves nothing behind after healing", bool(left), leftovers(t["id"]) if not left else "")
+
+
+def narrow_route() -> None:
+    """A route of 1420 that says nothing of it (ICMP lost on the way): a tunnel whose packets are bigger comes up, lets
+    the ping through and then hangs at the first full packet"""
+    print("\n== a narrower route", flush=True)
+    narrow(1420)
+    # what the agents measured of the whole route is forgotten with them
+    for n in AGENTS:
+        run(["systemctl", "stop", AGENTS[n]])
+        start_agent(n)
+    for name in ("awg direct", "gre", "kcp reverse", "hq reverse", "faketcp reverse", "tcp direct"):
+        t = api.must("POST", "/v1/tunnels", {"name": name, "entry": "ir", "exit": "ex", **dict(CASES)[name]})
+
+        def whole() -> bool:
+            open_ports()
+            return bool(helper(["tcp", IR_USER, 6001, "G", 2_000_000, 20])["ok"])
+
+        ok, took = wait(whole, 90, 1)
+        check(f"{name}: a download over a route of 1420", bool(ok), f"{took:.0f} s")
+        u = helper(["tcp", IR_USER, 6001, "P", 2_000_000, 30])
+        check(f"{name}: an upload over it", u["ok"], json.dumps(u))
+        w = helper(["udp", IR_USER, 6002, 200, WG_PACKET, 5])
+        check(f"{name}: WireGuard-sized packets over it", w["loss"] <= 2, json.dumps(w))
+        api.must("DELETE", f"/v1/tunnels/{t['id']}")
+        wait(lambda: not leftovers(t["id"]), 30, 1)
+    narrow(None)
 
 
 def without_controller() -> None:
@@ -683,8 +772,9 @@ def mixed() -> None:
             ok, took = wait(up, 90, 1)
             if check(f"{who}: carries", bool(ok), f"{took:.0f} s"):
                 d = helper(["tcp", IR_USER, 6001, "G", 5_000_000, 60])
-                g = helper(["udp", IR_USER, 6002, 200, 160, 10])
-                check(f"{who}: TCP and UDP are whole", d["ok"] and g["loss"] <= 2, json.dumps({"tcp": d, "udp": g}))
+                g = helper(["udp", IR_USER, 6002, 200, SMALL, 10])
+                w = helper(["udp", IR_USER, 6002, 200, WG_PACKET, 5])
+                check(f"{who}: TCP and UDP are whole", d["ok"] and max(g["loss"], w["loss"]) <= 2, json.dumps({"tcp": d, "udp": g, "wireguard": w}))
                 # that end is updated: its service is stopped and the new program takes over
                 run(["systemctl", "stop", AGENTS[n]])
                 start_agent(n)
@@ -700,7 +790,7 @@ def mixed() -> None:
 
 
 def table() -> None:
-    cols = ["name", "up_s", "down", "up", "cpu_ms_mb", "ping", "jit", "wg_loss", "busy_ping", "busy_loss", "busy_mbit", "down3", "loss3", "ping3", "back_ex", "back_ir", "back_crash", "back_cut", "mem_mb"]
+    cols = ["name", "up_s", "down", "up", "cpu_ms_mb", "ping", "jit", "wg_loss", "busy", "busy_mbit", "down3", "lossy", "lossy_busy", "back_ex", "back_ir", "back_crash", "back_cut", "mem_mb"]
     out = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
     out += ["| " + " | ".join(str(r.get(c, "")) for c in cols) + " |" for r in rows]
     text = "\n".join(out)
@@ -761,7 +851,7 @@ DEEP = {"tcp reverse, 4 links", "wss reverse, spoofed name, cut hello", "h2 reve
 PARTS: dict[str, tuple[tuple[str, ...], tuple[Callable[[], None], ...]]] = {
     "stream": (("tcp", "wss", "h2"), ()),
     "udp": (("kcp", "hq", "game", "faketcp"), ()),
-    "kernel": (("awg", "nat", "gre"), (self_healing,)),
+    "kernel": (("awg", "nat", "gre"), (self_healing, narrow_route)),
     "whole": ((), (without_controller, strangers, idle)),
     "mixed": ((), (mixed,)),
 }
