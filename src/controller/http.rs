@@ -716,6 +716,7 @@ fn end_json(s: &Option<Status>) -> Value {
         Some(s) => json!({
             "links": s.links, "want": s.want, "rtt_ms": s.rtt_ms, "rx_bytes": s.rx_bytes,
             "tx_bytes": s.tx_bytes, "error": s.error, "since": s.since, "listening": s.listening,
+            "mtu": s.mtu,
         }),
     }
 }

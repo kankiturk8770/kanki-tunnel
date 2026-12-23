@@ -190,6 +190,8 @@ pub struct Status {
     pub quality: Option<serde_json::Value>,
     /// links whose UDP takes the datagram lane (`game` transport, both ends updated)
     pub lanes: usize,
+    /// 4.3: the MTU of the interface the packets cross whole (AmneziaWG, GRE; 0 = no interface, so no limit of its own)
+    pub mtu: u16,
 }
 
 pub(super) struct State {
@@ -485,6 +487,7 @@ impl Running {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
             lanes: alive.iter().filter(|s| s.lane_on()).count(),
+            mtu: 0,
         }
     }
 }

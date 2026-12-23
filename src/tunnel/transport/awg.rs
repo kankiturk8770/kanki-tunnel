@@ -1068,6 +1068,7 @@ pub fn statuses() -> Vec<super::engine::Status> {
                 None
             },
             lanes: 0,
+            mtu: w.mtu,
         });
     }
     out

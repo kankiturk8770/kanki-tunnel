@@ -12,6 +12,7 @@ usage: sudo KANKI_LIVE_TEST=1 [PART=stream|udp|kernel|whole|mixed] [ONLY=text] [
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
@@ -106,7 +107,10 @@ def serve() -> None:
                     return
                 n = struct.unpack(">I", h[1:])[0]
                 if h[:1] == b"G":
-                    c.sendall(pattern(n))
+                    # piece by piece: made whole, the gigabyte of `mix_job` kept the echo below waiting for 0.5-1 s,
+                    # and that was measured as the tunnel's delay
+                    for at in range(0, n, len(BLOCK)):
+                        c.sendall(BLOCK[: n - at])
                 else:
                     d = hashlib.sha256()
                     left = n
@@ -261,9 +265,9 @@ def mix_job(host: str, tcp: int, udp: int, count: int, downloads: int) -> dict[s
     return {"udp": udps, "mbit": mbit}
 
 
-def helper(args: list[Any], timeout: int = 180) -> dict[str, Any]:
-    """One of the jobs above as the user"""
-    out = ns(US, [sys.executable, "-I", str(Path(__file__).resolve()), "--job", json.dumps(args)], timeout)
+def helper(args: list[Any], timeout: int = 180, where: str = US) -> dict[str, Any]:
+    """One of the jobs above, as the user (or straight from another end of the network)"""
+    out = ns(where, [sys.executable, "-I", str(Path(__file__).resolve()), "--job", json.dumps(args)], timeout)
     r: dict[str, Any] = json.loads(out.strip().splitlines()[-1])
     return r
 
@@ -442,6 +446,8 @@ CASES: list[tuple[str, dict[str, Any]]] = [
 REPAIRED = ("tcp", "wss", "h2", "game")
 # what carries UDP inside TCP: a lost segment holds everything behind it
 ORDERED = ("tcp", "wss", "h2")
+# what carries the packets of the users' own TCP as they are
+KERNEL = ("awg", "nat", "gre")
 
 
 def pieces(name: str, size: int) -> int:
@@ -459,12 +465,43 @@ def pieces(name: str, size: int) -> int:
     return 2 if size > 1000 else 1
 
 
+def expected_loss(name: str, size: int, loss: float) -> float:
+    """How much of a user's UDP is lost there and back, of 1, on a line that loses `loss` percent each way"""
+    p, n = loss / 100, 2 * pieces(name, size)
+    if name.endswith("FEC auto"):
+        # nothing is repaired until both ends know of the loss (three reports, 0.2 s apart: a seventh of the job);
+        # then there is one repair for each group, here the five packets that leave together, and two losses in a group
+        # are one too many
+        two = p * (1 - (1 - p) ** 5)
+        return (1 - (1 - p) ** n) / 7 + 1 - (1 - two) ** n
+    return 0.01 if name.startswith(REPAIRED) else 1 - (1 - p) ** n
+
+
+@functools.cache
+def busy_limit(name: str) -> float:
+    """The slowest one in a hundred while others download may take this long (ms). A tunnel of the kernel has the
+    users' own TCP on the line, which fills the queue in front of it with or without a tunnel: it may add a little to
+    what the bare line has (the same window lasts longer when each packet carries less)"""
+    if name.startswith(ORDERED):
+        return 700
+    return max(200, 1.15 * bare_line()) if name.startswith(KERNEL) else 200
+
+
+@functools.cache
+def bare_line() -> float:
+    line(0)
+    b = helper(["mix", EX_NET, TCP_PORT, UDP_PORT, 600, 2], where=IR)
+    slow = max(g["p99"] for g in b["udp"].values())
+    print(f"  the line itself, without a tunnel: {json.dumps(b)}", flush=True)
+    return float(slow)
+
+
 def udp_checks(what: str, name: str, got: dict[str, Any], count: int, loss: float, p99: float) -> None:
     """UDP of every size: no more lost than the line itself takes from it there and back (four standard deviations of
     room for chance, and a little for the first packets), and the slowest one in a hundred still in time"""
     for size in SIZES:
         g = got[str(size)]
-        gone = 0.01 if name.startswith(REPAIRED) else 1 - (1 - loss / 100) ** (2 * pieces(name, size))
+        gone = expected_loss(name, size, loss)
         limit = 100 * (gone + 4 * math.sqrt(gone * (1 - gone) / count)) + 1
         good = g["loss"] <= limit and g["ping"] is not None and g["p99"] <= p99
         check(f"{name}: {size} B packets {what}", good, f"{json.dumps(g)}, may be {limit:.1f}% and {p99:.0f} ms")
@@ -544,10 +581,10 @@ def one_case(name: str, spec: dict[str, Any], deep: bool) -> None:
         check(f"{name}: small packets", g["loss"] <= 1 and g["ping"] is not None and g["ping"] <= 2 * DELAY_MS + 8, json.dumps(g))
         check(f"{name}: WireGuard-sized packets", w["loss"] <= 2 and w["ping"] is not None and w["ping"] <= 2 * DELAY_MS + 8, json.dumps(w))
         # a game and a VPN while others download
-        ordered = name.startswith(ORDERED)
+        ordered, limit = name.startswith(ORDERED), busy_limit(name)
         b = helper(["mix", IR_USER, 6001, 6002, 600, 2])
         row.update(busy=both_ends(b["udp"]), busy_mbit=b["mbit"])
-        udp_checks("during a download", name, b["udp"], 600, 0, 700 if ordered else 200)
+        udp_checks("during a download", name, b["udp"], 600, 0, limit)
         # a bad line
         line(LOSS)
         time.sleep(1)
@@ -559,7 +596,7 @@ def one_case(name: str, spec: dict[str, Any], deep: bool) -> None:
         if not ordered:
             b = helper(["mix", IR_USER, 6001, 6002, 600, 2])
             row.update(lossy_busy=both_ends(b["udp"]))
-            udp_checks("over that line during a download", name, b["udp"], 600, LOSS, 200)
+            udp_checks("over that line during a download", name, b["udp"], 600, LOSS, limit)
         line(0)
     if ok and deep:
         # each end restarts, the controller is away, the line is cut
@@ -643,6 +680,16 @@ def narrow_route() -> None:
         check(f"{name}: a download over a route of 1420", bool(ok), f"{took:.0f} s")
         u = helper(["tcp", IR_USER, 6001, "P", 2_000_000, 30])
         check(f"{name}: an upload over it", u["ok"], json.dumps(u))
+        # what the panel fits its users' configs to: the MTU of the interface (none for a Kanki link). A new GRE link
+        # has it once both ends measured the route
+        most = {"awg direct": 1360, "gre": 1396}.get(name, 0)
+
+        def told() -> list[int]:
+            r = next(r for r in api.must("GET", "/v1/routes") if r["id"] == t["id"])
+            return [(r[end] or {}).get("mtu", 0) for end in ("entry_status", "exit_status")]
+
+        fits, took = wait(lambda: all(0 < m <= most if most else m == 0 for m in told()), 60, 1)
+        check(f"{name}: both ends tell the MTU of the link", bool(fits), f"{told()} after {took:.0f} s")
         w = helper(["udp", IR_USER, 6002, 200, WG_PACKET, 5])
         check(f"{name}: WireGuard-sized packets over it", w["loss"] <= 2, json.dumps(w))
         api.must("DELETE", f"/v1/tunnels/{t['id']}")

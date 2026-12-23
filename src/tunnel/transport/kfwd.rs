@@ -638,6 +638,12 @@ fn gre_mtu(route: Option<u16>) -> u16 {
     })
 }
 
+/// The MTU interface `name` has now (None = there is no such interface; that is said where it is made)
+fn link_mtu(name: &str) -> Option<u16> {
+    let now = std::fs::read_to_string(format!("/sys/class/net/{}/mtu", name)).ok()?;
+    now.trim().parse().ok()
+}
+
 /// Gives every GRE link the MTU its route has room for: 1476 on a route of less than 1500 was a link that dropped
 /// every full packet. The route is measured once an hour.
 fn fit_links(ready: &[(FwdSpec, Ipv4Addr)]) {
@@ -651,11 +657,9 @@ fn fit_links(ready: &[(FwdSpec, Ipv4Addr)]) {
                 m
             }
         };
-        let (name, want) = (w.iface(), gre_mtu(route).to_string());
-        // (a link that could not be made has no such file; that is said where it is made)
-        let now = std::fs::read_to_string(format!("/sys/class/net/{}/mtu", name));
-        if now.is_ok_and(|m| m.trim() != want) {
-            must("ip", &s(&["link", "set", &name, "mtu", &want]));
+        let (name, want) = (w.iface(), gre_mtu(route));
+        if link_mtu(&name).is_some_and(|m| m != want) {
+            must("ip", &s(&["link", "set", &name, "mtu", &want.to_string()]));
         }
     }
 }
@@ -1094,6 +1098,11 @@ pub fn statuses() -> Vec<super::engine::Status> {
                     None
                 },
                 lanes: 0,
+                mtu: if w.gre() {
+                    link_mtu(&w.iface()).unwrap_or(0)
+                } else {
+                    0
+                },
             }
         })
         .collect()
