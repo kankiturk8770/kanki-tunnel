@@ -30,9 +30,9 @@ pub(super) const LOOPBACK: &str = "127.0.0.1:0";
 
 /// A UDP socket of a relay, with deep buffers
 pub(super) async fn deep_socket(
-    addr: impl tokio::net::ToSocketAddrs,
+    addr: impl tokio::net::ToSocketAddrs + Copy,
 ) -> std::io::Result<UdpSocket> {
-    let s = UdpSocket::bind(addr).await?;
+    let s = crate::sys::bind_port(|| UdpSocket::bind(addr)).await?;
     crate::sys::deep_buffers(&s);
     Ok(s)
 }
@@ -175,7 +175,7 @@ async fn pump(mut pipe: Pipe, public: Arc<Held<UdpSocket>>, mask: Arc<Mask>, to:
 /// serves every client on the port.
 pub async fn server(port: u16, token: &str, kcp_local: SocketAddr) -> Res<(Relay<()>, Gone)> {
     let mask = Arc::new(Mask::new(token));
-    let (public, gone) = held(deep_socket(format!("0.0.0.0:{}", port)).await?);
+    let (public, gone) = held(deep_socket(("0.0.0.0", port)).await?);
     let public = Arc::new(public);
     let peers: Arc<Peers<()>> = Peers::new("kcp obfs", kcp_local);
     let reaper = tokio::spawn(peers.clone().reap_forever());

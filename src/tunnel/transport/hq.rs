@@ -205,7 +205,8 @@ fn transport() -> Arc<TransportConfig> {
 /// Starts the `hq` server on UDP `0.0.0.0:port`.
 pub async fn serve(port: u16, token: &str, out: Inbox, sem: Arc<Semaphore>) -> Res<Bag> {
     let addr: SocketAddr = format!("0.0.0.0:{}", port).parse()?;
-    let (sock, gone) = MaskedSocket::bind(addr, Mask::new(token))?;
+    let bind = || async { MaskedSocket::bind(addr, Mask::new(token)) };
+    let (sock, gone) = crate::sys::bind_port(bind).await?;
     let endpoint = Endpoint::new_with_abstract_socket(
         EndpointConfig::default(),
         Some(server_config(transport())?),

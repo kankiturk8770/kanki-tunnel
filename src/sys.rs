@@ -1,5 +1,7 @@
 //! Running system programs (iptables, ip, ping, the AmneziaWG tools): never through a shell, always with a
 //! time limit, and a failure is logged with what was being done, never dropped.
+use std::future::Future;
+use std::io;
 use std::time::Duration;
 
 /// `prog args...` for at most `secs`: (exit status 0, stdout + stderr)
@@ -61,6 +63,28 @@ impl Seldom {
             *last = Some(now);
         }
         due
+    }
+}
+
+/// `bind_port` stops trying after a wait this long (all of them: 127 ms)
+const LAST_WAIT: Duration = Duration::from_millis(64);
+
+/// Binds a port, also when it was given back only now. A program that is started at that moment (the agent runs `ip`
+/// and `iptables` all the time) has the agent's open sockets until its own code runs, and with them the port: a tunnel
+/// that was changed then found it taken, and its users waited 5 s for the next try.
+pub async fn bind_port<T, F>(bind: impl Fn() -> F) -> io::Result<T>
+where
+    F: Future<Output = io::Result<T>>,
+{
+    let mut wait = Duration::from_millis(1);
+    loop {
+        match bind().await {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && wait <= LAST_WAIT => {
+                tokio::time::sleep(wait).await;
+                wait *= 2;
+            }
+            done => return done,
+        }
     }
 }
 
@@ -178,6 +202,36 @@ pub fn ping_ms(out: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 4.3: a port that is free a moment later is taken then; one that somebody has is still an error, and so is
+    /// anything else, at once
+    #[tokio::test(start_paused = true)]
+    async fn a_port_given_back_only_now_is_bound() {
+        // the system's answers, one for each try
+        let tries = std::cell::Cell::new(0);
+        let answers = |free_at: u32, else_: io::ErrorKind| {
+            tries.set(0);
+            let tries = &tries;
+            move || async move {
+                tries.set(tries.get() + 1);
+                if tries.get() < free_at {
+                    return Err(io::Error::from(else_));
+                }
+                Ok(())
+            }
+        };
+        let taken = io::ErrorKind::AddrInUse;
+        bind_port(answers(4, taken)).await.expect("free by then");
+        assert_eq!(tries.get(), 4);
+
+        let start = tokio::time::Instant::now();
+        let e = bind_port(answers(u32::MAX, taken)).await;
+        assert_eq!(e.expect_err("somebody has it").kind(), taken);
+        assert!(start.elapsed() < Duration::from_millis(200));
+
+        let e = bind_port(answers(2, io::ErrorKind::PermissionDenied)).await;
+        assert!(e.is_err() && tries.get() == 1);
+    }
 
     #[test]
     fn a_tunnel_socket_gets_more_than_the_usual_buffer() {

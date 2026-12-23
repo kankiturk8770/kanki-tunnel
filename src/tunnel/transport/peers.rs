@@ -69,6 +69,8 @@ pub struct Peers<X> {
     /// the KCP listener
     kcp: SocketAddr,
     table: Mutex<Table<X>>,
+    /// no client is entered any more (set and read with `table` locked)
+    stopped: AtomicBool,
     /// the datagram lane of each client, by the address KCP sees it from, until its link takes it
     ports: Mutex<HashMap<SocketAddr, Arc<Port>>>,
 }
@@ -79,12 +81,14 @@ impl<X: Clone + Send + 'static> Peers<X> {
             what,
             kcp,
             table: Mutex::new(HashMap::new()),
+            stopped: AtomicBool::new(false),
             ports: Mutex::new(HashMap::new()),
         })
     }
 
     /// The client at `from`, entered when it is new: `start` makes its pump. `kcp` is the KCP datagram this packet
-    /// carries, if one can be seen in it. None: there is no room for it, or its socket failed (said in the log).
+    /// carries, if one can be seen in it. None: there is no room for it, its socket failed (said in the log), or the
+    /// relay stopped.
     /// Called by one task only, the relay's receiver.
     pub async fn client<F, P>(
         &self,
@@ -114,6 +118,12 @@ impl<X: Clone + Send + 'static> Peers<X> {
             }
         };
         let (port, lane) = Port::pair(super::dgram::MAX_WIRE);
+        let mut table = self.table();
+        // a receiver that was aborted still runs to its next `await`: the pump of a client it entered then was stopped
+        // by nobody, and kept the public port of a tunnel that was gone
+        if self.stopped.load(Ordering::Relaxed) {
+            return None;
+        }
         self.ports().insert(local, port);
         let proven = Arc::new(AtomicBool::new(false));
         let (pump, more) = start(Pipe {
@@ -134,7 +144,7 @@ impl<X: Clone + Send + 'static> Peers<X> {
             conv: head.map(|h| h.0),
             before,
         };
-        self.table().insert(from, peer);
+        table.insert(from, peer);
         Some(client)
     }
 
@@ -195,9 +205,11 @@ impl<X: Clone + Send + 'static> Peers<X> {
         }
     }
 
-    /// Ends every pump: the relay stops
-    pub fn clear(&self) {
-        for (_, p) in self.table().drain() {
+    /// Ends every pump, and lets no new one start: the relay stops
+    pub fn stop(&self) {
+        let mut table = self.table();
+        self.stopped.store(true, Ordering::Relaxed);
+        for (_, p) in table.drain() {
             p.pump.abort();
         }
         self.ports().clear();
@@ -233,7 +245,7 @@ impl<X: Clone + Send + 'static> Drop for Relay<X> {
         for t in &self.tasks {
             t.abort();
         }
-        self.peers.clear();
+        self.peers.stop();
     }
 }
 
@@ -415,5 +427,32 @@ mod tests {
         // late packets of the old link do not bring it back
         assert_eq!(at(4, kcp(70, 81, 0)).await, second);
         assert_eq!(peers.table().len(), 1);
+    }
+
+    /// 4.3: a client that comes in while the relay stops is not entered: its pump held the tunnel's port for good, and
+    /// the same tunnel, changed and started again, found it taken
+    #[tokio::test]
+    async fn a_relay_that_stopped_takes_no_client() {
+        use crate::tunnel::link::{held, Bag};
+        let peers: Arc<Peers<()>> = Peers::new("test", "127.0.0.1:9".parse().expect("addr"));
+        let (public, gone) = held(());
+        let public = Arc::new(public);
+        let start = |_: Pipe| {
+            let public = public.clone();
+            let pump = async move {
+                let _public = public;
+                std::future::pending().await
+            };
+            (pump, ())
+        };
+        let from = |i: u16| SocketAddr::from(([10, 0, 0, 1], 4000 + i));
+        assert!(peers.client(from(0), None, start).await.is_some());
+        peers.stop();
+        assert!(peers.client(from(1), None, start).await.is_none());
+        assert!(peers.table().is_empty() && peers.ports().is_empty());
+        drop(public);
+        let mut port = Bag::default();
+        port.ports.push(gone);
+        port.close().await.expect("nobody holds it");
     }
 }

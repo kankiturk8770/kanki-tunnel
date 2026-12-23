@@ -18,7 +18,7 @@ const MAX_USER_TCP: usize = 4096;
 pub async fn tcp(bind: String, port: u16, target: String, state: Arc<State>) {
     let addr = host_port(&bind, port);
     let l = loop {
-        match TcpListener::bind(&addr).await {
+        match crate::sys::bind_port(|| TcpListener::bind(&addr)).await {
             Ok(l) => break l,
             Err(e) => {
                 state.set_err(format!("TCP port {} is busy: {}", port, e));
@@ -129,7 +129,7 @@ impl Flows {
 pub async fn udp(bind: String, port: u16, target: String, state: Arc<State>) {
     let addr = host_port(&bind, port);
     let sock = loop {
-        match UdpSocket::bind(&addr).await {
+        match crate::sys::bind_port(|| UdpSocket::bind(&addr)).await {
             Ok(s) => {
                 crate::sys::deep_buffers(&s);
                 break Arc::new(s);

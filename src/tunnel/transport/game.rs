@@ -248,7 +248,7 @@ pub async fn server(
     g: GameOpts,
 ) -> Res<(Relay<Coding>, Gone)> {
     let mask = Arc::new(Mask::new(token));
-    let (public, gone) = held(deep_socket(format!("0.0.0.0:{}", port)).await?);
+    let (public, gone) = held(deep_socket(("0.0.0.0", port)).await?);
     let public = Arc::new(public);
     let peers: Arc<Peers<Coding>> = Peers::new("game link", kcp_local);
     let reaper = tokio::spawn(peers.clone().reap_forever());

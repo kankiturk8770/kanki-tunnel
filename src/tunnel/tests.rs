@@ -746,21 +746,22 @@ async fn stop_and_start_again(transport: &str, base: u16, udp: bool) {
     assert!(wait_links(&entry, 1).await && wait_links(&exit, 1).await);
     check_tcp(base + 1, 50_000).await;
     entry.stop().await;
-    // the user port and the tunnel port are free the moment it returns
+    // the user port and the tunnel port are free when it returns (`bind_port`: another test may start a program now)
+    let tcp = |ip, port| crate::sys::bind_port(move || TcpListener::bind((ip, port)));
     drop(
-        TcpListener::bind(("127.0.0.1", base + 1))
+        tcp("127.0.0.1", base + 1)
             .await
             .expect("the user port is still held"),
     );
     if udp {
         drop(
-            UdpSocket::bind(("0.0.0.0", base))
+            crate::sys::bind_port(|| UdpSocket::bind(("0.0.0.0", base)))
                 .await
                 .expect("the tunnel port is still held"),
         );
     } else {
         drop(
-            TcpListener::bind(("0.0.0.0", base))
+            tcp("0.0.0.0", base)
                 .await
                 .expect("the tunnel port is still held"),
         );
