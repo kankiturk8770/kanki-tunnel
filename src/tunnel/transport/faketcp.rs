@@ -97,7 +97,7 @@ impl Numbers {
         let ahead = |of: u32| end.wrapping_sub(of) as i32;
         let moved = self
             .ack
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |now| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |now| {
                 (ahead(now) > 0).then_some(end)
             });
         moved.is_ok() && ahead(self.told.load(Ordering::Relaxed)) >= ACK_EVERY

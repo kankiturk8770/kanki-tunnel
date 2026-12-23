@@ -21,7 +21,7 @@ use std::time::Duration;
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf,
 };
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
@@ -390,6 +390,19 @@ fn tune(s: &TcpStream) {
     }
 }
 
+/// The biggest TCP segment of a link: packets of 1400 bytes (1420 over IPv6), for the routes between Iran and abroad
+/// that carry no more than 1420 and say so to nobody. There a link stood still, in each direction, until the kernel
+/// had probed its way down (seconds). It is part of what the ends agree on in the handshake, so one end that knows it
+/// is enough for both directions.
+const SEGMENT: u32 = 1360;
+
+/// Before the handshake: on a socket that is not connected yet, or on a listener (what it accepts has the same)
+fn fit_route<S: std::os::fd::AsFd>(s: &S) {
+    if let Err(e) = socket2::SockRef::from(s).set_tcp_mss(SEGMENT) {
+        eprintln!("tunnel link: TCP_MAXSEG: {}", e);
+    }
+}
+
 /// A close that failed because the link was already gone says nothing; anything else is logged
 fn log_close(e: &str) {
     let gone = [
@@ -505,11 +518,33 @@ pub(super) fn frag_bytes() -> usize {
 
 /// Connects to `remote` and returns the TCP stream (10 s limit), with TCP_NODELAY on.
 pub(super) async fn tcp_connect(remote: &str) -> Res<TcpStream> {
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(remote))
+    let tcp = tokio::time::timeout(Duration::from_secs(10), connect_any(remote))
         .await
         .map_err(|_| "connect timeout")??;
     tune(&tcp);
     Ok(tcp)
+}
+
+/// The first address of `remote` that answers, else what the last one said
+async fn connect_any(remote: &str) -> std::io::Result<TcpStream> {
+    let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "the name has no address");
+    for addr in tokio::net::lookup_host(remote).await? {
+        match connect_one(addr).await {
+            Ok(tcp) => return Ok(tcp),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+async fn connect_one(addr: std::net::SocketAddr) -> std::io::Result<TcpStream> {
+    let sock = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    fit_route(&sock);
+    sock.connect(addr).await
 }
 
 /// TLS client handshake over a fresh TCP stream (12 s limit); with `frag` the ClientHello leaves
@@ -809,7 +844,9 @@ async fn serve_tcp(
     out: Inbox,
     sem: Arc<tokio::sync::Semaphore>,
 ) -> Res<Bag> {
-    let (l, gone) = held(TcpListener::bind(format!("0.0.0.0:{}", port)).await?);
+    let l = crate::sys::bind_port(|| TcpListener::bind(("0.0.0.0", port))).await?;
+    fit_route(&l);
+    let (l, gone) = held(l);
     let transport = transport.to_string();
     let task = tokio::spawn(async move {
         loop {
@@ -1203,6 +1240,28 @@ mod link_tests {
         let tcp = tcp_connect(&addr).await.expect("connect");
         let set = socket2::SockRef::from(&tcp).tcp_notsent_lowat();
         assert_eq!(set.expect("option"), NOT_SENT);
+    }
+
+    /// 4.3: a route that drops packets over 1420 bytes without a word does not stop a link, whichever end is new:
+    /// neither sends bigger ones (over loopback, whose own segments are 64 KB)
+    #[tokio::test]
+    async fn no_segment_of_a_link_is_too_big_for_a_narrow_route() {
+        let mss = |s: &TcpStream| socket2::SockRef::from(s).tcp_mss().expect("option");
+        // we dial, the other end knows nothing of it
+        let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = l.local_addr().expect("addr").to_string();
+        let (ours, theirs) = tokio::join!(tcp_connect(&addr), l.accept());
+        let (ours, (theirs, _)) = (ours.expect("connect"), theirs.expect("accept"));
+        assert!(mss(&ours) <= SEGMENT && mss(&theirs) <= SEGMENT);
+        // the other end dials our listener
+        let port = 24890;
+        let _listener = Listener::bind("tcp", port, "", "", "tok", Default::default())
+            .await
+            .expect("listen");
+        let theirs = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        assert!(mss(&theirs) <= SEGMENT);
     }
 
     #[test]
