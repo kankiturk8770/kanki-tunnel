@@ -16,6 +16,11 @@ use std::time::{Duration, Instant};
 
 pub const CONF_DIR: &str = "/etc/amnezia/amneziawg";
 const PREFIX: &str = "kawg";
+/// The interface's MTU when the panel sets none. On the bare line: with the 60 bytes WireGuard and IPv4 put around a
+/// packet it still fits a route of 1420 (it was 1380: such a route dropped every full packet without a word)
+const PLAIN_MTU: u16 = 1360;
+/// ... and inside another transport: the packet goes in two halves on its datagram lane (`dgram.rs`)
+const WRAPPED_MTU: u16 = 1280;
 
 // ------------------------------------------------------------------ what the panel stores
 
@@ -93,9 +98,9 @@ impl AwgCfg {
         if self.mtu >= 1000 && self.mtu <= 1500 {
             self.mtu
         } else if self.wrap {
-            1280
+            WRAPPED_MTU
         } else {
-            1380
+            PLAIN_MTU
         }
     }
 }
@@ -401,6 +406,17 @@ fn exit_isolation(s: &AwgSpec) -> Vec<String> {
     v
 }
 
+/// The directions of an interface in which TCP segments are fitted to its MTU
+const CLAMPED: [&str; 2] = ["-o", "-i"];
+
+/// The rule (chain and match) that does it for one of them
+fn clamp(way: &str, iface: &str) -> String {
+    format!(
+        "FORWARD {} {} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+        way, iface
+    )
+}
+
 /// the text of the .conf file (also what the panel offers for download)
 pub fn render(s: &AwgSpec) -> String {
     let s = &safe(s);
@@ -424,12 +440,12 @@ pub fn render(s: &AwgSpec) -> String {
         let del = format!("iptables -w {} || true", a);
         // a rule that is still there is not added twice: an interface that vanished without its PostDown
         // left its rules behind, and every new start added a copy that nothing removed any more
-        match a
-            .strip_prefix("-I ")
-            .map(|r| format!("-C {}", r))
-            .or_else(|| a.contains(" -A ").then(|| a.replacen(" -A ", " -C ", 1)))
-        {
-            Some(there) => format!("iptables -w {} 2>/dev/null || {}", there, del),
+        let mut words: Vec<&str> = a.split(' ').collect();
+        match words.iter_mut().find(|w| matches!(**w, "-I" | "-A")) {
+            Some(w) => {
+                *w = "-C";
+                format!("iptables -w {} 2>/dev/null || {}", words.join(" "), del)
+            }
             None => del,
         }
     };
@@ -442,6 +458,15 @@ pub fn render(s: &AwgSpec) -> String {
         ipt("-I FORWARD -o %i -j ACCEPT"),
         ipt("-D FORWARD -o %i -j ACCEPT"),
     );
+    // TCP through the interface, both ways: segments that fit its MTU. Without it a connection whose path drops the
+    // "packet too big" message opened and then hung at its first full packet
+    for way in CLAMPED {
+        let r = clamp(way, "%i");
+        both(
+            ipt(&format!("-t mangle -I {}", r)),
+            ipt(&format!("-t mangle -D {}", r)),
+        );
+    }
     if s.lockdown {
         // wrapped: the interface is only for the machine itself; nobody can probe the port
         let r = format!("-p udp --dport {} ! -i lo -j DROP", s.listen);
@@ -516,6 +541,11 @@ pub fn render(s: &AwgSpec) -> String {
         }
     }
     c.push_str("PostUp = sysctl -w net.ipv4.ip_forward=1 >/dev/null || true\n");
+    if s.role == "entry" && !s.src_routes.is_empty() {
+        // the answers come in through an interface the main table does not use for them: a strict reverse-path check
+        // (the default of some systems) dropped them all. 2 = loose; it goes with the interface
+        c.push_str("PostUp = sysctl -w net.ipv4.conf.%i.rp_filter=2 >/dev/null || true\n");
+    }
     for l in &up {
         c.push_str(&format!("PostUp = {}\n", l));
     }
@@ -650,8 +680,24 @@ fn ensure_tools() -> Result<(), String> {
     }
 }
 
-fn up_now(iface: &str) -> bool {
-    run("awg", &["show", iface], 10).0
+/// Whether the kernel has a network interface of this name
+fn there(iface: &str) -> bool {
+    std::path::Path::new("/sys/class/net").join(iface).exists()
+}
+
+/// Whether the interface is up. None: it is there, but `awg` could not be asked just now (a time limit, no memory for
+/// a new process), which says nothing about the tunnel
+fn up_now(iface: &str) -> Option<bool> {
+    let (ok, out) = run("awg", &["show", iface], 10);
+    if ok || !there(iface) || out.contains("Unable to access interface") {
+        return Some(ok);
+    }
+    eprintln!(
+        "awg tunnel {}: awg show: {}",
+        iface,
+        super::sys::last_line(&out)
+    );
+    None
 }
 
 /// seconds without a handshake after which the other end's name is looked up again
@@ -691,28 +737,93 @@ fn follow_name(w: &AwgSpec) {
     }
 }
 
-/// How many firewall rules naming the interface the .conf `text` adds, per table (filter, nat)
-fn own_rules(text: &str) -> (usize, usize) {
-    let of = |nat: bool| {
-        text.lines()
-            .filter(|l| l.starts_with("PostUp = iptables") && l.contains(" %i "))
-            .filter(|l| l.contains("-t nat") == nat)
-            .count()
+/// The tables whose rules the tunnel cannot do without
+const NEEDED: [&str; 2] = ["filter", "nat"];
+
+/// How many firewall rules naming the interface the .conf `text` adds to `table`
+fn own_rules(text: &str, table: &str) -> usize {
+    let of = |l: &str| {
+        let mut words = l.split(' ').skip_while(|w| *w != "-t");
+        words.nth(1).unwrap_or("filter") == table
     };
-    (of(false), of(true))
+    text.lines()
+        .filter(|l| l.starts_with("PostUp = iptables") && l.contains(" %i ") && of(l))
+        .count()
 }
 
-/// Whether the interface's own firewall rules are all still there (another program may have flushed them)
-fn rules_whole(iface: &str, text: &str) -> bool {
-    let want = own_rules(text);
-    let have = |args: &[&str]| {
-        run("iptables", args, 20)
-            .1
+/// Whether the interface's own firewall rules are all still there (another program may have flushed them), given what
+/// `list` says of each table. None: a table could not be read, which says nothing about its rules (4.3: a busy
+/// iptables lock was taken for missing rules, and a tunnel full of users was taken down and up again)
+fn rules_whole(iface: &str, text: &str, list: impl Fn(&str) -> Option<String>) -> Option<bool> {
+    let mut whole = Some(true);
+    for table in NEEDED {
+        let want = own_rules(text, table);
+        if want == 0 {
+            continue;
+        }
+        let Some(rules) = list(table) else {
+            whole = None;
+            continue;
+        };
+        let have = rules
             .lines()
             .filter(|l| l.split_whitespace().any(|w| w == iface))
-            .count()
+            .count();
+        if have < want {
+            return Some(false);
+        }
+    }
+    whole
+}
+
+/// The clamps of `iface` that are not in `rules` (the mangle table as `iptables -S` lists it)
+fn missing_clamps(iface: &str, rules: &str) -> Vec<&'static str> {
+    let has = |way: &str| {
+        rules.lines().any(|l| {
+            let words: Vec<&str> = l.split_whitespace().collect();
+            words.windows(2).any(|w| w == [way, iface]) && words.contains(&"TCPMSS")
+        })
     };
-    have(&["-w", "-S"]) >= want.0 && have(&["-w", "-t", "nat", "-S"]) >= want.1
+    CLAMPED.into_iter().filter(|way| !has(way)).collect()
+}
+
+/// Puts back a clamp that is gone, on the running interface: not worth a restart of the tunnel, and on a kernel that
+/// cannot clamp every round would have been one
+fn keep_clamped(iface: &str) {
+    static SAID: super::sys::Seldom = super::sys::Seldom::new();
+    let Some(rules) = table_rules("mangle") else {
+        return;
+    };
+    for way in missing_clamps(iface, &rules) {
+        let rule = clamp(way, iface);
+        let args: Vec<&str> = ["-w", "-t", "mangle", "-I"]
+            .into_iter()
+            .chain(rule.split(' '))
+            .collect();
+        let (ok, out) = run("iptables", &args, 20);
+        if !ok {
+            SAID.say(|| {
+                format!(
+                    "awg tunnel {}: TCP segments are not fitted to its MTU: {}",
+                    iface,
+                    super::sys::last_line(&out)
+                )
+            });
+        }
+    }
+}
+
+/// What `iptables -S` says of a table; None when it could not be asked (said in the log)
+fn table_rules(table: &str) -> Option<String> {
+    let (ok, out) = run("iptables", &["-w", "-t", table, "-S"], 20);
+    if !ok {
+        eprintln!(
+            "awg tunnel: iptables -t {} -S: {}",
+            table,
+            super::sys::last_line(&out)
+        );
+    }
+    ok.then_some(out)
 }
 
 fn down(iface: &str) {
@@ -773,8 +884,10 @@ fn reconcile() {
                     .map(|t| t == text)
                     .unwrap_or(false);
                 let up = up_now(&w.iface);
-                if !same || !up || !rules_whole(&w.iface, &text) {
-                    if up {
+                // only what is known to be missing is put right: a check that failed leaves a running tunnel alone
+                let whole = || rules_whole(&w.iface, &text, table_rules) != Some(false);
+                if !same || up == Some(false) || !whole() {
+                    if up != Some(false) {
                         down(&w.iface);
                     }
                     // 3.85: the private key goes in at once with 0600, in one rename (it was written world-readable
@@ -798,6 +911,7 @@ fn reconcile() {
                     }
                 }
                 if err.is_empty() {
+                    keep_clamped(&w.iface);
                     let due = guard()
                         .looked
                         .get(&w.iface)
@@ -1014,7 +1128,96 @@ mod tests {
             );
         }
         // FORWARD in and out; the entry's MASQUERADE (its DNAT rule names no interface)
-        assert_eq!(own_rules(&c), (2, 1));
+        assert_eq!(NEEDED.map(|t| own_rules(&c, t)), [2, 1]);
+    }
+
+    /// 4.3: TCP is fitted to the interface's MTU both ways, and the rules go with the interface; the route of the VPN
+    /// users gets a loose reverse-path check
+    #[test]
+    fn tcp_fits_the_interface() {
+        let mut s = AwgSpec {
+            iface: "kawg1".into(),
+            role: "entry".into(),
+            address: "10.88.1.1/30".into(),
+            peer_ip: "10.88.1.2".into(),
+            ..Default::default()
+        };
+        let c = render(&s);
+        for way in ["-o", "-i"] {
+            let r = format!(
+                "FORWARD {way} %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+            );
+            assert!(c.contains(&format!(
+                "PostUp = iptables -w -t mangle -C {r} 2>/dev/null || iptables -w -t mangle -I {r} || true\n"
+            )));
+            assert!(c.contains(&format!(
+                "PostDown = iptables -w -t mangle -D {r} || true\n"
+            )));
+        }
+        assert!(!c.contains("rp_filter"));
+        s.src_routes = vec!["10.8.0.0/24".into()];
+        assert!(render(&s).contains("PostUp = sysctl -w net.ipv4.conf.%i.rp_filter=2 "));
+        s.role = "exit".into();
+        let c = render(&s);
+        assert!(!c.contains("rp_filter") && c.contains("TCPMSS"));
+        // as iptables lists them: a missing one is found, the other interface's do not count
+        let listed = |way: &str, iface: &str| {
+            format!("-A FORWARD {way} {iface} -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n")
+        };
+        let both = listed("-o", "kawg1") + &listed("-i", "kawg1");
+        assert!(missing_clamps("kawg1", &both).is_empty());
+        let other = listed("-o", "kawg1") + &listed("-i", "kawg11");
+        assert_eq!(missing_clamps("kawg1", &other), ["-i"]);
+    }
+
+    /// 4.3: an iptables that could not be asked says nothing about the rules: the running tunnel is left alone. Rules
+    /// that are really gone are still put back
+    #[test]
+    fn a_failed_check_is_not_a_missing_rule() {
+        let s = AwgSpec {
+            iface: "kawg1".into(),
+            role: "entry".into(),
+            address: "10.88.1.1/30".into(),
+            peer_ip: "10.88.1.2".into(),
+            fwd_tcp: vec!["8443:443".into()],
+            ..Default::default()
+        };
+        let text = render(&s);
+        let filter =
+            "-P FORWARD ACCEPT\n-A FORWARD -o kawg1 -j ACCEPT\n-A FORWARD -i kawg1 -j ACCEPT\n";
+        let nat = "-A POSTROUTING -o kawg1 -j MASQUERADE\n";
+        let whole = |filter: Option<&str>, nat: Option<&str>| {
+            rules_whole("kawg1", &text, |t| {
+                if t == "nat" { nat } else { filter }.map(str::to_string)
+            })
+        };
+        assert_eq!(whole(Some(filter), Some(nat)), Some(true));
+        assert_eq!(whole(None, Some(nat)), None);
+        assert_eq!(whole(Some(filter), None), None);
+        assert_eq!(whole(None, None), None);
+        assert_eq!(whole(Some("-P FORWARD ACCEPT\n"), None), Some(false));
+        assert_eq!(whole(None, Some("")), Some(false));
+        // another interface's rules are not ours
+        assert_eq!(
+            whole(Some(&filter.replace("kawg1", "kawg11")), Some(nat)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn the_default_mtu_fits_the_route() {
+        let mtu = |wrap: bool, mtu: u16| {
+            AwgCfg {
+                wrap,
+                mtu,
+                ..Default::default()
+            }
+            .mtu_or_default()
+        };
+        // 60 bytes of WireGuard and IPv4 around it: a route of 1420 still carries a full packet
+        assert_eq!((mtu(false, 0), mtu(false, 0) + 60), (1360, 1420));
+        assert_eq!(mtu(true, 0), 1280);
+        assert_eq!(mtu(false, 1420), 1420, "what the admin set stays");
     }
 
     /// The entry reaches only the forwarded ports and the routes it was given on the exit: never SSH, the panel or

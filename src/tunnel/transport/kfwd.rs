@@ -17,6 +17,16 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const GRE_PREFIX: &str = "kfg";
+/// What GRE puts in front of a packet: its own IPv4 header (20) and 4 bytes
+const GRE_HEAD: u16 = 24;
+/// The link's MTU while the route's is not known (ICMP does not pass, or was not asked yet): fits a route of 1444
+const GRE_MTU: u16 = 1420;
+/// ... and its limits: a route of 1280 (less is an answer that cannot be right) and one of 1500
+const GRE_MTU_MIN: u16 = 1256;
+const GRE_MTU_MAX: u16 = 1476;
+/// How long a measured route is believed, and one that did not answer is left alone
+const ROUTE_FOR: Duration = Duration::from_secs(3600);
+const ROUTE_RETRY: Duration = Duration::from_secs(600);
 const CHAINS: &[(&str, &str, &str)] = &[
     // (table, our chain, the built-in chain it hangs from)
     ("nat", "KFWD-PRE", "PREROUTING"),
@@ -216,24 +226,27 @@ pub fn rules(w: &FwdSpec, peer: Ipv4Addr) -> Vec<Rule> {
             }
         }
         out.push(("filter", s(&["-A", "KFWD-IN", "-i", &i, "-j", "DROP"])));
-        // TCP through the link: segments that fit its MTU, never a black hole
-        out.push((
-            "mangle",
-            s(&[
-                "-A",
-                "KFWD-MSS",
-                "-o",
-                &w.iface(),
-                "-p",
-                "tcp",
-                "--tcp-flags",
-                "SYN,RST",
-                "SYN",
-                "-j",
-                "TCPMSS",
-                "--clamp-mss-to-pmtu",
-            ]),
-        ));
+        // TCP through the link: segments that fit its MTU, never a black hole. Both ways: the end that answers
+        // may be the one that sends the big ones
+        for way in ["-o", "-i"] {
+            out.push((
+                "mangle",
+                s(&[
+                    "-A",
+                    "KFWD-MSS",
+                    way,
+                    &w.iface(),
+                    "-p",
+                    "tcp",
+                    "--tcp-flags",
+                    "SYN,RST",
+                    "SYN",
+                    "-j",
+                    "TCPMSS",
+                    "--clamp-mss-to-pmtu",
+                ]),
+            ));
+        }
     }
     let target = w.target.trim().parse::<Ipv4Addr>().ok();
     if w.role == "exit" {
@@ -426,6 +439,8 @@ struct Shared {
     /// the /32 routes put into GRE links: (target, link). 3.85: the ones no tunnel wants any more are taken out
     /// (a target that changed left its old route behind, pointing into the link)
     routes: Vec<(String, String)>,
+    /// the MTU of the route to each other server (None: it did not answer), and when it was measured
+    paths: HashMap<Ipv4Addr, (Option<u16>, Instant)>,
 }
 
 fn busy() -> &'static AtomicBool {
@@ -540,42 +555,154 @@ fn fill_chains(rules: &[Rule]) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether each of our chains still holds its rules (another program may have flushed or removed them)
-fn chains_whole(rules: &[Rule]) -> bool {
+/// What `iptables -S <chain>` says. None: it could not be asked (said in the log); that is not an answer
+/// about the rules. A chain that is not there is an empty list.
+fn listed(table: &str, chain: &str) -> Option<String> {
+    let (ok, out) = ipt(table, &s(&["-S", chain]));
+    listing(ok, out).or_else(|| {
+        eprintln!(
+            "direct tunnel: iptables -t {} -S {} gave no answer",
+            table, chain
+        );
+        None
+    })
+}
+
+/// The answer in what an `iptables -S <chain>` came back with
+fn listing(ok: bool, out: String) -> Option<String> {
+    if ok {
+        return Some(out);
+    }
+    out.contains("No chain/target/match by that name")
+        .then(String::new)
+}
+
+/// Whether each of our chains still holds its rules (another program may have flushed or removed them), given what
+/// `list` says of a chain. One that could not be read counts as whole (4.3: a busy iptables lock was taken for missing
+/// rules, and writing them again set every tunnel's traffic count back to zero)
+fn chains_whole(rules: &[Rule], list: impl Fn(&str, &str) -> Option<String>) -> bool {
     CHAINS.iter().all(|(table, ch, _)| {
         let want = rules
             .iter()
             .filter(|(t, a)| t == table && a.get(1).is_some_and(|c| c == ch))
             .count();
-        let (ok, list) = ipt(table, &s(&["-S", ch]));
-        ok && list.lines().filter(|l| l.starts_with("-A ")).count() == want
+        list(table, ch).is_none_or(|l| {
+            // (an empty chain is listed with its name: without it the chain itself is gone)
+            !l.is_empty() && l.lines().filter(|l| l.starts_with("-A ")).count() == want
+        })
     })
 }
 
-/// Whether the GRE links of `ready` are there, up, and point at the right server
+/// Whether the text `ip -d link show` gave of a link has `key value` in it
+fn says(d: &str, key: &str, value: &str) -> bool {
+    let words: Vec<&str> = d.split_whitespace().collect();
+    words.windows(2).any(|w| w == [key, value])
+}
+
+/// Whether a GRE link runs between the right two addresses (`from`: this server's, None when it is not known)
+fn right_ends(d: &str, from: Option<Ipv4Addr>, peer: Ipv4Addr) -> bool {
+    says(d, "remote", &peer.to_string()) && from.is_none_or(|f| says(d, "local", &f.to_string()))
+}
+
+/// Whether the GRE links of `ready` are there, up, and run between the right addresses
 fn links_whole(ready: &[(FwdSpec, Ipv4Addr)]) -> bool {
     ready.iter().filter(|(w, _)| w.gre()).all(|(w, peer)| {
         let (ok, d) = run("ip", &s(&["-d", "link", "show", &w.iface()]));
-        ok && d.contains(&format!("remote {}", peer)) && d.contains(",UP")
+        ok && right_ends(&d, address_to(*peer), *peer) && d.contains(",UP")
     })
+}
+
+/// The address this server reaches `peer` from. A GRE link without one sent from whichever address its route had, and a
+/// server with several answered from another one than the other end was told: its packets were not taken.
+fn address_to(peer: Ipv4Addr) -> Option<Ipv4Addr> {
+    let ask = || {
+        let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        // (no packet leaves: connecting a UDP socket only asks the routing table; the port is any)
+        s.connect((peer, 9))?;
+        s.local_addr()
+    };
+    match ask() {
+        Ok(std::net::SocketAddr::V4(a)) if !a.ip().is_unspecified() => Some(*a.ip()),
+        Ok(_) => None,
+        Err(e) => {
+            eprintln!("direct tunnel: no route to {}: {}", peer, e);
+            None
+        }
+    }
+}
+
+/// The MTU of a GRE link over a route of `route`
+fn gre_mtu(route: Option<u16>) -> u16 {
+    route.map_or(GRE_MTU, |m| {
+        m.saturating_sub(GRE_HEAD).clamp(GRE_MTU_MIN, GRE_MTU_MAX)
+    })
+}
+
+/// Gives every GRE link the MTU its route has room for: 1476 on a route of less than 1500 was a link that dropped
+/// every full packet. The route is measured once an hour.
+fn fit_links(ready: &[(FwdSpec, Ipv4Addr)]) {
+    for (w, peer) in ready.iter().filter(|(w, _)| w.gre()) {
+        let known = guard().paths.get(peer).copied();
+        let route = match known {
+            Some((m, at)) if at.elapsed() < m.map_or(ROUTE_RETRY, |_| ROUTE_FOR) => m,
+            _ => {
+                let m = super::engine::route_mtu(&peer.to_string());
+                guard().paths.insert(*peer, (m, Instant::now()));
+                m
+            }
+        };
+        let (name, want) = (w.iface(), gre_mtu(route).to_string());
+        // (a link that could not be made has no such file; that is said where it is made)
+        let now = std::fs::read_to_string(format!("/sys/class/net/{}/mtu", name));
+        if now.is_ok_and(|m| m.trim() != want) {
+            must("ip", &s(&["link", "set", &name, "mtu", &want]));
+        }
+    }
+}
+
+/// The `iptables-restore --noflush` text that makes our jump the first rule of a built-in chain, given the chain's
+/// list; None when it is first already. In one step: no packet passes between the old jump going and the new one
+/// coming (it went without our rules, past the drop of what may not reach this server)
+fn first_text(table: &str, ch: &str, from: &str, list: &str) -> Option<String> {
+    let jump = format!("{} -j {}", from, ch);
+    let rules = || list.lines().map(str::trim).filter(|l| l.starts_with("-A "));
+    let ours = |l: &&str| l.strip_prefix("-A ").is_some_and(|r| r == jump);
+    let copies = rules().filter(ours).count();
+    if copies == 1 && rules().next().is_some_and(|l| ours(&l)) {
+        return None;
+    }
+    let old = format!("-D {}\n", jump).repeat(copies);
+    Some(format!("*{}\n{}-I {}\nCOMMIT\n", table, old, jump))
 }
 
 /// our jumps stay first in the built-in chains: a firewall turned on later (ufw) puts its own in front,
 /// and its default "deny" would then drop the GRE packets or the forwarded ports before our rules see them
 fn keep_first() {
     for (table, ch, from) in CHAINS {
-        let (_, list) = ipt(table, &s(&["-S", from]));
-        let first = list.lines().find(|l| l.starts_with("-A "));
-        if first
-            .map(|l| l.trim() == format!("-A {} -j {}", from, ch))
-            .unwrap_or(false)
-        {
+        let Some(text) = listed(table, from).and_then(|l| first_text(table, ch, from, &l)) else {
             continue;
+        };
+        let (ok, out) = super::sys::run_in("iptables-restore", &["-w", "--noflush"], &text, 30);
+        if !ok {
+            eprintln!(
+                "direct tunnel: {} is not first in {}: {}",
+                ch,
+                from,
+                super::sys::last_line(&out)
+            );
         }
-        let jump = s(&[from, "-j", ch]);
-        while ipt(table, &[vec!["-D".to_string()], jump.clone()].concat()).0 {}
-        must_ipt(table, &[vec!["-I".to_string()], jump].concat());
     }
+}
+
+/// The arguments of `ip` that make a GRE link
+fn tunnel_add(name: &str, from: Option<Ipv4Addr>, peer: Ipv4Addr) -> Vec<String> {
+    let mut a = s(&["tunnel", "add", name, "mode", "gre", "remote"]);
+    a.push(peer.to_string());
+    if let Some(f) = from {
+        a.extend(["local".to_string(), f.to_string()]);
+    }
+    a.extend(s(&["ttl", "255"]));
+    a
 }
 
 /// GRE interfaces: the wanted ones exist with the right peer, the others go
@@ -605,25 +732,12 @@ fn gre_links(want: &[(FwdSpec, Ipv4Addr)]) -> HashMap<String, String> {
     for (w, peer) in want.iter().filter(|(w, _)| w.gre()) {
         let name = w.iface();
         let (there, d) = run("ip", &s(&["-d", "link", "show", &name]));
-        let right = there && d.contains(&format!("remote {}", peer));
-        if !right {
+        let from = address_to(*peer);
+        if !(there && right_ends(&d, from, *peer)) {
             if there {
                 must("ip", &s(&["link", "del", &name]));
             }
-            let (ok, out) = run(
-                "ip",
-                &s(&[
-                    "tunnel",
-                    "add",
-                    &name,
-                    "mode",
-                    "gre",
-                    "remote",
-                    &peer.to_string(),
-                    "ttl",
-                    "255",
-                ]),
-            );
+            let (ok, out) = run("ip", &tunnel_add(&name, from, *peer));
             if !ok {
                 let why = out.lines().last().unwrap_or("ip tunnel add failed");
                 err.insert(w.tid.clone(), if why.contains("No such device") || why.contains("not supported") {
@@ -633,6 +747,12 @@ fn gre_links(want: &[(FwdSpec, Ipv4Addr)]) -> HashMap<String, String> {
                 });
                 continue;
             }
+            // (one that runs already keeps what `fit_links` gave it)
+            let known = guard().paths.get(peer).and_then(|p| p.0);
+            must(
+                "ip",
+                &s(&["link", "set", &name, "mtu", &gre_mtu(known).to_string()]),
+            );
         }
         if !must(
             "ip",
@@ -643,7 +763,7 @@ fn gre_links(want: &[(FwdSpec, Ipv4Addr)]) -> HashMap<String, String> {
                 "dev",
                 &name,
             ]),
-        ) || !must("ip", &s(&["link", "set", &name, "mtu", "1476", "up"]))
+        ) || !must("ip", &s(&["link", "set", &name, "up"]))
         {
             err.insert(
                 w.tid.clone(),
@@ -684,7 +804,7 @@ fn reconcile() {
         && errors.is_empty();
     if same && !want.is_empty() {
         let all: Vec<Rule> = ready.iter().flat_map(|(w, p)| rules(w, *p)).collect();
-        if !links_whole(&ready) || !chains_whole(&all) {
+        if !links_whole(&ready) || !chains_whole(&all, listed) {
             eprintln!(
                 "direct tunnel: another program changed its rules or links: they are put back"
             );
@@ -806,6 +926,8 @@ fn reconcile() {
             }
         }
     }
+    // last: measuring a route takes a while, and the links carry already
+    fit_links(&ready);
 }
 
 /// The wanted tunnels are checked again (`set_desired` with the same list: it looks every 15 s at most)
@@ -1143,6 +1265,145 @@ mod tests {
         })
         .is_err());
         assert!(!busy().load(Ordering::SeqCst));
+    }
+
+    /// 4.3: the link gets what its route has room for; TCP is fitted to it both ways
+    #[test]
+    fn a_gre_link_fits_its_route() {
+        assert_eq!(gre_mtu(Some(1500)), 1476);
+        assert_eq!(gre_mtu(Some(1450)), 1426);
+        assert_eq!(gre_mtu(Some(1280)), 1256);
+        assert_eq!(gre_mtu(None), 1420, "no answer: fits most routes");
+        // answers that cannot be right
+        assert_eq!(gre_mtu(Some(576)), 1256);
+        assert_eq!(gre_mtu(Some(0)), 1256);
+        assert_eq!(gre_mtu(Some(9000)), 1476);
+        let w = FwdSpec {
+            tid: "t6".into(),
+            role: "exit".into(),
+            mode: "gre".into(),
+            peer: "203.0.113.7".into(),
+            n: 6,
+            ..Default::default()
+        };
+        let r = joined(&rules(&w, "203.0.113.7".parse().unwrap()));
+        for way in ["-o", "-i"] {
+            assert!(r.contains(&format!("mangle -A KFWD-MSS {way} kfg6 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu")));
+        }
+    }
+
+    /// 4.3: the link is made from the address this server reaches the other one from, and one made from another
+    /// (an older release, a server that changed its address) is not taken for the right one
+    #[test]
+    fn a_gre_link_has_both_addresses() {
+        let peer: Ipv4Addr = "203.0.113.7".parse().unwrap();
+        let from: Ipv4Addr = "198.51.100.4".parse().unwrap();
+        assert_eq!(
+            tunnel_add("kfg6", Some(from), peer).join(" "),
+            "tunnel add kfg6 mode gre remote 203.0.113.7 local 198.51.100.4 ttl 255"
+        );
+        assert_eq!(
+            tunnel_add("kfg6", None, peer).join(" "),
+            "tunnel add kfg6 mode gre remote 203.0.113.7 ttl 255"
+        );
+        let shown = "9: kfg6@NONE: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1476 qdisc noqueue state UNKNOWN\n    link/gre 198.51.100.4 peer 203.0.113.7 promiscuity 0\n    gre remote 203.0.113.7 local 198.51.100.4 ttl 255 addrgenmode eui64";
+        assert!(right_ends(shown, Some(from), peer) && right_ends(shown, None, peer));
+        assert!(!right_ends(
+            shown,
+            Some("198.51.100.40".parse().unwrap()),
+            peer
+        ));
+        assert!(!right_ends(
+            shown,
+            Some(from),
+            "203.0.113.70".parse().unwrap()
+        ));
+        assert!(!right_ends(
+            &shown.replace(" local 198.51.100.4", ""),
+            Some(from),
+            peer
+        ));
+        // the machine's own way: a loopback peer is reached from loopback
+        assert_eq!(address_to(Ipv4Addr::LOCALHOST), Some(Ipv4Addr::LOCALHOST));
+    }
+
+    /// 4.3: an iptables that gave no answer (a lock held too long) is not a missing rule: nothing is written again and
+    /// the traffic counts go on. A chain that is really gone, or has fewer rules, is
+    #[test]
+    fn a_failed_check_is_not_a_missing_rule() {
+        let w = FwdSpec {
+            tid: "t7".into(),
+            role: "entry".into(),
+            mode: "nat".into(),
+            peer: "203.0.113.7".into(),
+            tcp: vec!["8443:443".into()],
+            ..Default::default()
+        };
+        let all = rules(&w, "203.0.113.7".parse().unwrap());
+        let full = |table: &str, ch: &str| {
+            let mut l = format!("-N {ch}\n");
+            for (t, a) in all.iter().filter(|(t, a)| *t == table && a[1] == ch) {
+                l += &format!("{} {t}\n", a.join(" "));
+            }
+            Some(l)
+        };
+        assert!(chains_whole(&all, full));
+        let one = |answer: Option<String>| {
+            move |t: &str, c: &str| {
+                if c == "KFWD-PRE" {
+                    answer.clone()
+                } else {
+                    full(t, c)
+                }
+            }
+        };
+        assert!(chains_whole(&all, one(None)));
+        assert!(
+            !chains_whole(&all, one(Some(String::new()))),
+            "the chain is gone"
+        );
+        assert!(
+            !chains_whole(&all, one(Some("-N KFWD-PRE\n".into()))),
+            "it was flushed"
+        );
+        // what iptables says when a chain is not there, and when it could not look
+        assert_eq!(
+            listing(
+                false,
+                "iptables: No chain/target/match by that name.".into()
+            ),
+            Some(String::new())
+        );
+        assert_eq!(listing(false, "timed out after 30 s".into()), None);
+        assert_eq!(listing(true, "-N X\n".into()), Some("-N X\n".into()));
+    }
+
+    /// 4.3: our jump goes to the front in one step, whatever was there; nothing is done when it is there already
+    #[test]
+    fn the_jump_moves_to_the_front_in_one_step() {
+        let text = |list: &str| first_text("filter", "KFWD-IN", "INPUT", list);
+        let (ours, ufw) = ("-A INPUT -j KFWD-IN\n", "-A INPUT -j ufw-before-input\n");
+        assert_eq!(text(&format!("-P INPUT DROP\n{ours}{ufw}")), None);
+        assert_eq!(
+            text(&format!("-P INPUT DROP\n{ufw}{ours}")).as_deref(),
+            Some("*filter\n-D INPUT -j KFWD-IN\n-I INPUT -j KFWD-IN\nCOMMIT\n")
+        );
+        assert_eq!(
+            text(&format!("-P INPUT DROP\n{ufw}")).as_deref(),
+            Some("*filter\n-I INPUT -j KFWD-IN\nCOMMIT\n")
+        );
+        // a second copy goes too, also with one in front
+        assert_eq!(
+            text(&format!("{ours}{ufw}{ours}")).as_deref(),
+            Some(
+                "*filter\n-D INPUT -j KFWD-IN\n-D INPUT -j KFWD-IN\n-I INPUT -j KFWD-IN\nCOMMIT\n"
+            )
+        );
+        // a rule that only looks like ours stays
+        assert_eq!(
+            text("-A INPUT -s 10.0.0.1/32 -j KFWD-IN\n").as_deref(),
+            Some("*filter\n-I INPUT -j KFWD-IN\nCOMMIT\n")
+        );
     }
 
     /// 4.1: every table is written in one step, holds each of our chains (an empty one too) and exactly the
