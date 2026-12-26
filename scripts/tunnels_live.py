@@ -457,10 +457,7 @@ ORDERED = ("tcp", "wss", "h2")
 def pieces(name: str, size: int) -> int:
     """How many packets one UDP packet of the user is on the line between the servers"""
     whole = size + 28
-    if name.startswith("awg inside"):
-        # cut at the link's 1280, and the bigger part goes in two pieces on the lane
-        return 3 if whole > 1280 else 1
-    if name.startswith("awg"):
+    if name.startswith("awg") and not name.startswith("awg inside"):
         return 2 if whole > 1360 else 1
     if name == "gre":
         return 2 if whole > 1476 else 1
