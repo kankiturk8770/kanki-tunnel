@@ -47,7 +47,7 @@ const FRAG_HEAD: usize = 4 + 1 + 1;
 pub const MAX_WIRE: usize = 1080;
 /// Largest mux frame this lane carries (in pieces): every UDP packet of a 1500-byte network with the mux header.
 /// A bigger one takes the stream
-const MAX_DGRAM_FRAME: usize = 2048;
+pub(super) const MAX_DGRAM_FRAME: usize = 2048;
 /// Most pieces of one frame: two for a full VPN packet, three where the carrier's datagrams are small (QUIC)
 const MAX_FRAGS: usize = 3;
 /// What this end says about itself in `DGOK`: 1 = it puts frames together from pieces
@@ -536,7 +536,14 @@ mod tests {
             }
         }
         // the edges: the biggest whole frame, the biggest in pieces, and one byte more
-        for (len, n) in [(MAX_FRAME, 1), (MAX_FRAME + 1, 2), (MAX_DGRAM_FRAME, 2)] {
+        // (1300 and 1550: a full packet of an AmneziaWG link of 1280 and of 1500 in here cost the same)
+        for (len, n) in [
+            (MAX_FRAME, 1),
+            (MAX_FRAME + 1, 2),
+            (1300, 2),
+            (1550, 2),
+            (MAX_DGRAM_FRAME, 2),
+        ] {
             assert_eq!(x.send(&packet(len)), Sent::Queued);
             assert_eq!(drain(&mut ex).len(), n, "{len}");
         }

@@ -268,4 +268,39 @@ mod tests {
         assert_eq!(ping_ms("1 packets transmitted, 0 received"), None);
         assert_eq!(last_line("a\nb\n\n"), "b");
     }
+
+    /// install.sh writes the file of kernel settings the panel's program shares (99-kanki.conf) whole: a setting its cores
+    /// need was lost with every update of kanki-tunnel. One the kernel does not take is left out, not an error
+    #[test]
+    fn the_installer_keeps_the_settings_the_panels_cores_need() {
+        let sh = include_str!("../install.sh");
+        let at = sh.find("\ntune_net(){").expect("tune_net");
+        let end = sh[at..].find("\n}\n").expect("its end");
+        let dir = std::env::temp_dir().join(format!("kt-sysctl-{}", crate::util::rand_token(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("99-kanki.conf");
+        let conf_of = |refused: &str| {
+            let text = format!(
+                "set -e\nmodprobe(){{ :; }}; info(){{ :; }}; die(){{ echo \"$*\"; exit 1; }}\n\
+                sysctl(){{ [ \"$3\" != '{}' ]; }}\n{}\n}}\ntune_net\n",
+                refused,
+                sh[at..at + end].replace("/etc/sysctl.d/99-kanki.conf", &conf.to_string_lossy())
+            );
+            let (ok, out) = run("bash", &["-c", &text], 20);
+            assert!(ok, "{}", out);
+            std::fs::read_to_string(&conf).unwrap()
+        };
+        let all = conf_of("");
+        for k in [
+            "net.ipv4.tcp_notsent_lowat=131072",
+            "net.ipv4.tcp_slow_start_after_idle=0",
+            "net.ipv4.tcp_mtu_probing=1",
+            "net.netfilter.nf_conntrack_max=1048576",
+        ] {
+            assert_eq!(all.lines().filter(|l| *l == k).count(), 1, "{}", k);
+        }
+        let without = conf_of("net.ipv4.tcp_notsent_lowat=131072");
+        assert_eq!(without.lines().count() + 1, all.lines().count());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

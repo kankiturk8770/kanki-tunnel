@@ -201,13 +201,11 @@ fn save_cache(specs: &[Spec]) {
     }
 }
 
-/// Applies `specs`: the engine, then the firewall (blocking, off the async workers)
-async fn apply(mgr: &Manager, specs: Vec<Spec>) {
+/// Applies `specs`: the engine, then the firewall. true = the firewall is to be asked again
+async fn apply(mgr: &Manager, specs: Vec<Spec>) -> bool {
     let fw_specs = specs.clone();
     mgr.apply(specs).await;
-    if let Err(e) = tokio::task::spawn_blocking(move || crate::fw::sync(&fw_specs)).await {
-        eprintln!("agent: firewall task: {}", e);
-    }
+    crate::fw::keep(fw_specs).await
 }
 
 /// Whether the `fails`-th failed sync in a row is worth a line in the log
@@ -234,9 +232,11 @@ pub async fn run(path: &str) -> Result<(), String> {
         c.url
     );
     let mut last: Option<Vec<Spec>> = None;
+    // ports the firewall could not judge yet
+    let mut fw_left = false;
     if let Some(specs) = load_cache() {
         eprintln!("agent: starting {} saved tunnel(s)", specs.len());
-        apply(&mgr, specs.clone()).await;
+        fw_left = apply(&mgr, specs.clone()).await;
         last = Some(specs);
     }
     let stop = crate::util::stop_signal();
@@ -265,7 +265,7 @@ pub async fn run(path: &str) -> Result<(), String> {
                 if last.as_ref() != Some(&s.specs) {
                     eprintln!("agent: {} tunnel(s) from the controller", s.specs.len());
                     save_cache(&s.specs);
-                    apply(&mgr, s.specs.clone()).await;
+                    fw_left = apply(&mgr, s.specs.clone()).await;
                     fw_seen = crate::fw::stamp();
                     last = Some(s.specs);
                 }
@@ -287,11 +287,9 @@ pub async fn run(path: &str) -> Result<(), String> {
         // what other programs undo is put back, with or without a controller: interfaces and rules of the
         // kernel tunnels, and the ports of a firewall that was turned on or changed since
         mgr.tend();
-        if let Some(specs) = last.as_ref().filter(|_| fw_seen != crate::fw::stamp()) {
-            let specs = specs.clone();
-            if let Err(e) = tokio::task::spawn_blocking(move || crate::fw::sync(&specs)).await {
-                eprintln!("agent: firewall task: {}", e);
-            }
+        let look = fw_left || fw_seen != crate::fw::stamp();
+        if let Some(specs) = last.as_ref().filter(|_| look) {
+            fw_left = crate::fw::keep(specs.clone()).await;
             fw_seen = crate::fw::stamp();
         }
     }

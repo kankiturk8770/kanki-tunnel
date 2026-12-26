@@ -72,9 +72,11 @@ tune_net(){
     net.netfilter.nf_conntrack_max=1048576 > "$tmp"
   # only what this kernel takes (no IPv6, no fq or no BBR is not an error): each one is tried first.
   # slow_start_after_idle: a tunnel's TCP link that was quiet for a moment keeps its speed. mtu_probing: a TCP
-  # connection whose route drops "packet too big" finds the size that passes instead of hanging
+  # connection whose route drops "packet too big" finds the size that passes instead of hanging. notsent_lowat: a short
+  # backlog of unsent data (the panel's cores on the same machine need it, and share this file)
   for k in net.ipv6.conf.all.forwarding=1 net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr \
-    net.ipv4.tcp_slow_start_after_idle=0 net.ipv4.tcp_mtu_probing=1; do
+    net.ipv4.tcp_slow_start_after_idle=0 net.ipv4.tcp_mtu_probing=1 \
+    net.ipv4.tcp_notsent_lowat=131072; do
     if sysctl -q -w "$k" >/dev/null; then
       echo "$k" >> "$tmp"
     else

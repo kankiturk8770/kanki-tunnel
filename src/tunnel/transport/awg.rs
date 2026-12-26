@@ -19,8 +19,10 @@ const PREFIX: &str = "kawg";
 /// The interface's MTU when the panel sets none. On the bare line: with the 60 bytes WireGuard and IPv4 put around a
 /// packet it still fits a route of 1420 (it was 1380: such a route dropped every full packet without a word)
 const PLAIN_MTU: u16 = 1360;
-/// ... and inside another transport: the packet goes in two halves on its datagram lane (`dgram.rs`)
-const WRAPPED_MTU: u16 = 1280;
+/// ... and inside another transport, which is on no line itself: a whole packet of a 1500-byte network. Its datagram lane
+/// (`dgram.rs`) takes that in two halves, as it did the 1280 of before; but at 1280 a user's full WireGuard packet was cut
+/// in two in front of the link (three packets on the line, and a lost one of them loses it)
+const WRAPPED_MTU: u16 = 1500;
 
 // ------------------------------------------------------------------ what the panel stores
 
@@ -1217,7 +1219,11 @@ mod tests {
         };
         // 60 bytes of WireGuard and IPv4 around it: a route of 1420 still carries a full packet
         assert_eq!((mtu(false, 0), mtu(false, 0) + 60), (1360, 1420));
-        assert_eq!(mtu(true, 0), 1280);
+        // inside a Kanki link: a full packet of any network whole, and with WireGuard's bytes (rounded up to 16), the
+        // junk in front of them and the link's own it still goes on the datagram lane
+        assert_eq!(mtu(true, 0), 1500);
+        let full = usize::from(mtu(true, 0)).next_multiple_of(16) + 32 + 256;
+        assert!(full < super::super::dgram::MAX_DGRAM_FRAME);
         assert_eq!(mtu(false, 1420), 1420, "what the admin set stays");
     }
 
