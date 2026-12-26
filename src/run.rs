@@ -58,7 +58,9 @@ pub async fn run(path: &str) -> Result<(), String> {
     let mgr = Manager::default();
     let specs = read(path)?;
     eprintln!("kanki-tunnel run: {} tunnel(s) from {}", specs.len(), path);
-    apply(&mgr, specs).await;
+    // ports the firewall could not judge yet: asked again with every look at the tunnels
+    let mut fw_left = apply(&mgr, specs.clone()).await;
+    let mut specs = specs;
     let mut hup = signal(SignalKind::hangup()).map_err(|e| format!("SIGHUP: {}", e))?;
     let stop = crate::util::stop_signal();
     tokio::pin!(stop);
@@ -67,11 +69,17 @@ pub async fn run(path: &str) -> Result<(), String> {
     loop {
         tokio::select! {
             _ = &mut stop => break,
-            _ = tend.tick() => mgr.tend(),
+            _ = tend.tick() => {
+                mgr.tend();
+                if fw_left {
+                    fw_left = crate::fw::keep(specs.clone()).await;
+                }
+            }
             _ = hup.recv() => match read(path) {
                 Ok(s) => {
                     eprintln!("kanki-tunnel run: {} read again ({} tunnel(s))", path, s.len());
-                    apply(&mgr, s).await;
+                    fw_left = apply(&mgr, s.clone()).await;
+                    specs = s;
                 }
                 Err(e) => eprintln!("kanki-tunnel run: {} (the running tunnels stay)", e),
             },
@@ -81,12 +89,11 @@ pub async fn run(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn apply(mgr: &Manager, specs: Vec<Spec>) {
+/// The engine, then the firewall. true = the firewall is to be asked again
+async fn apply(mgr: &Manager, specs: Vec<Spec>) -> bool {
     let fw = specs.clone();
     mgr.apply(specs).await;
-    if let Err(e) = tokio::task::spawn_blocking(move || crate::fw::sync(&fw)).await {
-        eprintln!("kanki-tunnel run: firewall task: {}", e);
-    }
+    crate::fw::keep(fw).await
 }
 
 #[cfg(test)]

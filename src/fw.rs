@@ -3,7 +3,9 @@
 //! never a rule the Kanki node on the same machine still needs (its owners in `/var/lib/kanki/fw.json`).
 //!
 //! The wanted rules are kept in `STATE` (`{"want": [...], "opened": [...]}`): the Kanki node's firewall
-//! guard reads `want` there and keeps these ports open too.
+//! guard reads `want` there and keeps these ports open too. Each program reads the other's state only, under the lock of
+//! whoever writes it (`<state>.lock`), and a state that does not read (`<state>.bak`, the last good copy, neither) is not
+//! «nobody needs a port»: nothing is closed until it does.
 use crate::api::link_protos;
 use crate::tunnel::engine::{parse_ports, Spec};
 use serde::{Deserialize, Serialize};
@@ -13,6 +15,18 @@ pub const STATE: &str = "/var/lib/kanki-tunnel/fw.json";
 /// the Kanki node's own firewall state (read only)
 const NODE_STATE: &str = "/var/lib/kanki/fw.json";
 const UFW_SECS: u64 = 20;
+
+/// The two states `sync` works with
+struct Files<'a> {
+    own: &'a str,
+    node: &'a str,
+}
+const HERE: Files = Files {
+    own: STATE,
+    node: NODE_STATE,
+};
+/// One run of ufw: (exit status 0, what it said)
+type Ufw<'a> = &'a dyn Fn(&[&str]) -> (bool, String);
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
 #[serde(default)]
@@ -99,52 +113,72 @@ fn port_of(r: &str) -> u16 {
         .unwrap_or(0)
 }
 
-/// Rules the Kanki node still needs (any of its owners)
-fn node_rules() -> BTreeSet<String> {
+fn backup(path: &str) -> String {
+    format!("{}.bak", path)
+}
+
+/// The state at `path`, or its last good copy. A missing file is an empty state; None = it is there, and neither reads
+fn read<T: serde::de::DeserializeOwned + Default>(path: &str) -> Option<T> {
+    let one = |path: &str| match std::fs::read_to_string(path) {
+        Ok(t) => serde_json::from_str(&t)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    };
+    let e = match one(path) {
+        Ok(v) => return Some(v.unwrap_or_default()),
+        Err(e) => e,
+    };
+    match one(&backup(path)) {
+        Ok(Some(v)) => {
+            eprintln!(
+                "firewall: {} is damaged ({}): using its last good copy",
+                path, e
+            );
+            Some(v)
+        }
+        _ => {
+            eprintln!(
+                "firewall: {} is damaged ({}) and has no good copy: no port is closed on its account",
+                path, e
+            );
+            None
+        }
+    }
+}
+
+/// Rules the Kanki node still needs (any of its owners), and its lock while they are looked at. None = not known now: its
+/// state is damaged, or being changed
+fn node_rules(path: &str) -> Option<(BTreeSet<String>, Option<crate::util::FileLock>)> {
     #[derive(Deserialize, Default)]
     #[serde(default)]
     struct Node {
         owners: std::collections::BTreeMap<String, BTreeSet<String>>,
     }
-    match std::fs::read_to_string(NODE_STATE) {
-        Ok(t) => match serde_json::from_str::<Node>(&t) {
-            Ok(n) => n.owners.into_values().flatten().collect(),
-            Err(e) => {
-                eprintln!("firewall: {}: {}", NODE_STATE, e);
-                BTreeSet::new()
+    let lock = match crate::util::FileLock::shared(&format!("{}.lock", path)) {
+        Ok(l) => l,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::WouldBlock {
+                eprintln!("firewall: {}.lock: {}", path, e);
             }
-        },
-        Err(_) => BTreeSet::new(),
-    }
+            return None;
+        }
+    };
+    let n: Node = read(path)?;
+    Some((n.owners.into_values().flatten().collect(), lock))
 }
 
-fn load() -> State {
-    match std::fs::read_to_string(STATE) {
-        Ok(t) => serde_json::from_str(&t).unwrap_or_else(|e| {
-            eprintln!(
-                "firewall: {} is damaged ({}): starting from nothing opened",
-                STATE, e
-            );
-            State::default()
-        }),
-        Err(_) => State::default(),
-    }
-}
-
-fn save(st: &State) {
-    if let Some(d) = std::path::Path::new(STATE).parent() {
-        if let Err(e) = crate::util::shared_dir(&d.to_string_lossy()) {
-            eprintln!("firewall: {}: {}", d.display(), e);
-            return;
-        }
-    }
-    match serde_json::to_string(st) {
-        Ok(t) => {
-            if let Err(e) = crate::util::write_private(STATE, &t) {
-                eprintln!("firewall: {}: {}", STATE, e);
-            }
-        }
-        Err(e) => eprintln!("firewall: state: {}", e),
+/// The state and its good copy (written second: one of the two is always whole)
+fn save(path: &str, st: &State) {
+    let r = serde_json::to_string(st)
+        .map_err(std::io::Error::from)
+        .and_then(|t| {
+            crate::util::write_private(path, &t)?;
+            crate::util::write_private(&backup(path), &t)
+        });
+    if let Err(e) = r {
+        eprintln!("firewall: {}: {}", path, e);
     }
 }
 
@@ -155,18 +189,17 @@ pub fn stamp() -> [Option<std::time::SystemTime>; 2] {
         .map(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok())
 }
 
-fn ufw_here() -> bool {
-    crate::sys::have("ufw")
-}
-
-fn ufw_status() -> Option<String> {
-    let (ok, out) = crate::sys::run("ufw", &["status"], UFW_SECS);
-    if ok {
-        Some(out)
-    } else {
-        eprintln!("firewall: ufw status: {}", crate::sys::last_line(&out));
-        None
+/// `ufw args...`: what it said, None (logged) when it failed
+fn asked(ufw: Ufw, args: &[&str]) -> Option<String> {
+    let (ok, out) = ufw(args);
+    if !ok {
+        eprintln!(
+            "firewall: ufw {}: {}",
+            args.join(" "),
+            crate::sys::last_line(&out)
+        );
     }
+    ok.then_some(out)
 }
 
 /// What to open and to close for `want` (pure: the rules decided here are what `sync` runs)
@@ -190,38 +223,78 @@ fn plan(
     (want, close)
 }
 
-/// Opens what the specs need and closes what this agent opened and nothing needs any more. Blocking.
-pub fn sync(specs: &[Spec]) {
-    let mut st = load();
-    let (want, close) = plan(&st, &wanted(specs), &ssh_ports(), &node_rules());
-    if !ufw_here() {
-        if st.want != want {
-            st.want = want;
-            save(&st);
+/// Opens what the specs need and closes what this agent opened and nothing needs any more. true = a port could not be
+/// judged (the node's state is being changed, or damaged): to be called again. Blocking.
+fn sync(specs: &[Spec]) -> bool {
+    let run = |args: &[&str]| crate::sys::run("ufw", args, UFW_SECS);
+    let ufw: Option<Ufw> = if crate::sys::have("ufw") {
+        Some(&run)
+    } else {
+        None
+    };
+    sync_in(&HERE, &wanted(specs), &ssh_ports(), ufw)
+}
+
+/// `sync`, off the async workers
+pub async fn keep(specs: Vec<Spec>) -> bool {
+    match tokio::task::spawn_blocking(move || sync(&specs)).await {
+        Ok(left) => left,
+        Err(e) => {
+            eprintln!("firewall: the task stopped: {}", e);
+            false
         }
-        return;
     }
-    let active = ufw_status();
+}
+
+fn sync_in(f: &Files, want: &BTreeSet<String>, ssh: &BTreeSet<u16>, ufw: Option<Ufw>) -> bool {
+    // the state is read, changed and written by one process at a time
+    let lock = std::path::Path::new(f.own)
+        .parent()
+        .map_or(Ok(()), |d| crate::util::shared_dir(&d.to_string_lossy()))
+        .and_then(|()| crate::util::FileLock::alone(&format!("{}.lock", f.own)));
+    if let Err(e) = &lock {
+        eprintln!("firewall: the state lock failed: {}", e);
+    }
+    // damaged beyond its copy: what was opened before stays open, and the state is written anew
+    let known = read(f.own);
+    let whole = known.is_some() && lock.is_ok();
+    let mut st: State = known.unwrap_or_default();
+    let node = node_rules(f.node);
+    let nobody = BTreeSet::new();
+    let (want, mut close) = plan(&st, want, ssh, node.as_ref().map_or(&nobody, |n| &n.0));
+    let left = !close.is_empty() && node.is_none();
+    if !whole || node.is_none() {
+        close.clear();
+    }
+    let Some(ufw) = ufw else {
+        if st.want != want || !whole {
+            st.want = want;
+            save(f.own, &st);
+        }
+        return false;
+    };
+    let active = asked(ufw, &["status"]);
     if let Some(status) = active.as_deref().filter(|s| s.contains("Status: active")) {
         for r in &want {
             let open = status
                 .lines()
                 .any(|l| l.split_whitespace().next() == Some(r.as_str()) && l.contains("ALLOW"));
             // a rule that is there already is not this agent's (the owner's, the node's): it is never closed here
-            if !open && crate::sys::logged("firewall", "ufw", &["allow", r], UFW_SECS) {
+            if !open && asked(ufw, &["allow", r]).is_some() {
                 eprintln!("firewall: opened {}", r);
                 st.opened.insert(r.clone());
             }
         }
     }
     for r in close {
-        if crate::sys::logged("firewall", "ufw", &["delete", "allow", &r], UFW_SECS) {
+        if asked(ufw, &["delete", "allow", &r]).is_some() {
             eprintln!("firewall: closed {} (no tunnel needs it)", r);
             st.opened.remove(&r);
         }
     }
     st.want = want;
-    save(&st);
+    save(f.own, &st);
+    left
 }
 
 #[cfg(test)]
@@ -249,6 +322,115 @@ mod tests {
             vec!["20001/udp".to_string()]
         );
         assert_eq!(close, vec!["20000/udp".to_string(), "8443/tcp".to_string()]);
+    }
+
+    /// A folder with both states, and a ufw that notes what it was told
+    struct Bench {
+        dir: std::path::PathBuf,
+        own: String,
+        node: String,
+        told: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Bench {
+        fn new() -> Bench {
+            let dir = std::env::temp_dir().join(format!("kt-fw-{}", crate::util::rand_token(8)));
+            std::fs::create_dir_all(dir.join("node")).unwrap();
+            let at = |f: &str| dir.join(f).to_string_lossy().to_string();
+            Bench {
+                own: at("fw.json"),
+                node: at("node/fw.json"),
+                told: Default::default(),
+                dir,
+            }
+        }
+
+        fn sync(&self, want: &[&str]) -> (bool, Vec<String>) {
+            let ufw = |a: &[&str]| {
+                if a != ["status"] {
+                    self.told.borrow_mut().push(a.join(" "));
+                }
+                (true, "Status: active\n".to_string())
+            };
+            let f = Files {
+                own: &self.own,
+                node: &self.node,
+            };
+            let left = sync_in(&f, &set(want), &BTreeSet::from([22]), Some(&ufw));
+            (left, self.told.take())
+        }
+
+        fn opened(&self) -> BTreeSet<String> {
+            let t = std::fs::read_to_string(&self.own).unwrap();
+            assert_eq!(std::fs::read_to_string(backup(&self.own)).unwrap(), t);
+            serde_json::from_str::<State>(&t).unwrap().opened
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.dir).unwrap();
+        }
+    }
+
+    fn set(v: &[&str]) -> BTreeSet<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_node_state_that_does_not_read_closes_no_port_until_it_does() {
+        let b = Bench::new();
+        let (left, told) = b.sync(&["443/tcp", "8443/tcp"]);
+        assert_eq!(
+            (left, told),
+            (false, vec!["allow 443/tcp".into(), "allow 8443/tcp".into()])
+        );
+        // the node's state is cut off: 443 may be its panel's
+        std::fs::write(&b.node, r#"{"owners":{"panel":["443/t"#).unwrap();
+        assert_eq!(b.sync(&["9000/udp"]), (true, vec!["allow 9000/udp".into()]));
+        assert_eq!(b.opened(), set(&["443/tcp", "8443/tcp", "9000/udp"]));
+        // so is its copy
+        std::fs::write(backup(&b.node), "").unwrap();
+        assert!(b.sync(&["9000/udp"]).0);
+        // the copy is good: closed now, except what the node needs
+        std::fs::write(backup(&b.node), r#"{"owners":{"panel":["443/tcp"]}}"#).unwrap();
+        let (left, told) = b.sync(&["9000/udp"]);
+        assert!(!left && told.contains(&"delete allow 8443/tcp".to_string()));
+        assert!(!told
+            .iter()
+            .any(|t| t.contains("443/tcp") && !t.contains("8443")));
+        assert_eq!(b.opened(), set(&["443/tcp", "9000/udp"]));
+    }
+
+    #[test]
+    fn ports_are_not_judged_while_the_node_changes_its_own() {
+        let b = Bench::new();
+        assert!(!b.sync(&["443/tcp"]).0);
+        std::fs::write(&b.node, r#"{"owners":{}}"#).unwrap();
+        let held = crate::util::FileLock::alone(&format!("{}.lock", b.node)).unwrap();
+        // it does not wait for the node either: what is wanted opens at once
+        assert_eq!(b.sync(&["80/tcp"]), (true, vec!["allow 80/tcp".into()]));
+        drop(held);
+        let (left, told) = b.sync(&["80/tcp"]);
+        assert!(!left && told.contains(&"delete allow 443/tcp".to_string()));
+    }
+
+    #[test]
+    fn a_damaged_state_of_its_own_comes_from_its_copy_or_closes_nothing() {
+        let b = Bench::new();
+        b.sync(&["443/tcp"]);
+        std::fs::write(&b.own, "{").unwrap();
+        let (_, told) = b.sync(&["80/tcp"]);
+        assert!(
+            told.contains(&"delete allow 443/tcp".to_string()),
+            "the copy knew it"
+        );
+        for f in [b.own.clone(), backup(&b.own)] {
+            std::fs::write(f, "").unwrap();
+        }
+        assert_eq!(b.sync(&["81/tcp"]), (false, vec!["allow 81/tcp".into()]));
+        // whole again, and the node's guard reads what the tunnels need
+        assert_eq!(b.opened(), set(&["81/tcp"]));
     }
 
     #[test]

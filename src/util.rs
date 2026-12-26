@@ -66,6 +66,55 @@ pub fn write_private_bytes(path: &str, data: &[u8]) -> std::io::Result<()> {
     res
 }
 
+/// An `flock` on a file, held while the guard lives
+pub struct FileLock(std::fs::File);
+
+impl FileLock {
+    fn on(f: std::fs::File, how: libc::c_int) -> std::io::Result<FileLock> {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: the descriptor belongs to `f`, which the guard keeps open until it unlocks it
+        if unsafe { libc::flock(f.as_raw_fd(), how) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(FileLock(f))
+    }
+
+    /// Waits until this process alone has `path` (made when missing)
+    pub fn alone(path: &str) -> std::io::Result<FileLock> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        Self::on(f, libc::LOCK_EX)
+    }
+
+    /// Keeps whoever changes what `path` guards out, without waiting: `WouldBlock` = it is being changed right now.
+    /// None = there is no such file
+    pub fn shared(path: &str) -> std::io::Result<Option<FileLock>> {
+        match std::fs::File::open(path) {
+            Ok(f) => Self::on(f, libc::LOCK_SH | libc::LOCK_NB).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: the file is open; a child that is just being started may still hold a copy, so it is unlocked by name
+        if unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) } != 0 {
+            eprintln!(
+                "a file lock could not be released: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
 /// A directory only its owner can enter (0700), made when missing
 pub fn private_dir(path: &str) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
