@@ -1,5 +1,9 @@
 # STATE
 
+## 4.3.2 — a wrong clock is called a wrong clock
+- `agent.rs` (`refusal`): a 401 over the time (`api::CLOCK_ERROR`, more than ±60 s) says that the clocks differ and what to do; it read «the controller does not know this agent any more», which sent people to enroll again.
+- `controller/http.rs`: wrong join tokens and wrong admin keys are counted by one function (`count_fail`, `locked_out`). `/v1/enroll` had its own count: after the first 10-minute lock an address was never locked again, and the table had no limit.
+
 ## 4.3.1 — whole packets inside a wrapped link, a firewall that closes nothing in doubt
 - `awg`: the default MTU of a wrapped link is 1500: the datagram lane takes it in the same two pieces as 1280, and a user's full WireGuard packet is no longer cut in front of the link (three packets on the line).
 - `fw.rs`: the state has a lock (`fw.json.lock`) and a last good copy (`.bak`); the node's state is read under the node's own lock, without waiting. A state that does not read closes no port; `sync` says so and is called again (`agent`, `run`).

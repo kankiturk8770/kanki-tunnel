@@ -125,19 +125,38 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         == 0
 }
 
+/// Whether `ip` is locked out: too many wrong admin keys or join tokens from it lately
+fn locked_out(ctl: &Ctl, ip: IpAddr) -> bool {
+    let f = ctl.fails.lock().unwrap_or_else(|e| e.into_inner());
+    f.get(&ip)
+        .is_some_and(|(n, since)| *n >= MAX_FAILS && (ctl.now)() - since < LOCK_SECS)
+}
+
+/// Counts a wrong admin key or join token from `ip` (a new count once the last one is as old as a lock); how many it
+/// has now
+fn count_fail(ctl: &Ctl, ip: IpAddr) -> u32 {
+    let now = (ctl.now)();
+    let mut f = ctl.fails.lock().unwrap_or_else(|e| e.into_inner());
+    if f.len() >= MAX_FAIL_IPS && !f.contains_key(&ip) {
+        if let Some(old) = f.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| *k) {
+            f.remove(&old);
+        }
+    }
+    let e = f.entry(ip).or_insert((0, now));
+    if now - e.1 >= LOCK_SECS {
+        *e = (0, now);
+    }
+    e.0 += 1;
+    e.0
+}
+
 /// Admin check: the bearer key, with a lockout after repeated failures from one address
 fn admin(ctl: &Ctl, h: &HeaderMap, ip: IpAddr) -> Result<(), Box<Response>> {
-    let now = (ctl.now)();
-    {
-        let f = ctl.fails.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((n, since)) = f.get(&ip) {
-            if *n >= MAX_FAILS && now - since < LOCK_SECS {
-                return Err(berr(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "too many failed attempts",
-                ));
-            }
-        }
+    if locked_out(ctl, ip) {
+        return Err(berr(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed attempts",
+        ));
     }
     let given = h
         .get("authorization")
@@ -151,20 +170,10 @@ fn admin(ctl: &Ctl, h: &HeaderMap, ip: IpAddr) -> Result<(), Box<Response>> {
             .remove(&ip);
         return Ok(());
     }
-    let mut f = ctl.fails.lock().unwrap_or_else(|e| e.into_inner());
-    if f.len() >= MAX_FAIL_IPS && !f.contains_key(&ip) {
-        if let Some(old) = f.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| *k) {
-            f.remove(&old);
-        }
-    }
-    let e = f.entry(ip).or_insert((0, now));
-    if now - e.1 >= LOCK_SECS {
-        *e = (0, now);
-    }
-    e.0 += 1;
     eprintln!(
         "controller: refused admin request from {} ({} failures)",
-        ip, e.0
+        ip,
+        count_fail(ctl, ip)
     );
     Err(berr(StatusCode::UNAUTHORIZED, "unauthorized"))
 }
@@ -196,10 +205,7 @@ async fn agent_auth(
     let ts: i64 = ts.parse().map_err(|_| unauthorized())?;
     let now = (ctl.now)();
     if (now - ts).abs() > api::SIG_WINDOW_SECS {
-        return Err(berr(
-            StatusCode::UNAUTHORIZED,
-            "the request's time is too far from the controller's clock",
-        ));
+        return Err(berr(StatusCode::UNAUTHORIZED, api::CLOCK_ERROR));
     }
     let aid = id.clone();
     let secret = blocking(ctl, move |c| db::agent_secret(c, &aid)).await?;
@@ -803,13 +809,8 @@ async fn enroll(
         return err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     // the same lockout as the admin key: join tokens are not guessed either
-    {
-        let f = ctl.fails.lock().unwrap_or_else(|e| e.into_inner());
-        if f.get(&peer.ip())
-            .is_some_and(|(n, s)| *n >= MAX_FAILS && (ctl.now)() - s < LOCK_SECS)
-        {
-            return err(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts");
-        }
+    if locked_out(&ctl, peer.ip()) {
+        return err(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts");
     }
     let id = parts[1].to_string();
     let hash = super::service::join_hash(&b.join);
@@ -830,13 +831,11 @@ async fn enroll(
             Json(api::EnrollResponse { id, secret }).into_response()
         }
         Ok(false) => {
-            let mut f = ctl.fails.lock().unwrap_or_else(|e| e.into_inner());
-            let e = f.entry(peer.ip()).or_insert((0, now));
-            e.0 += 1;
             eprintln!(
-                "controller: refused enrollment for {} from {}",
+                "controller: refused enrollment for {} from {} ({} failures)",
                 id,
-                peer.ip()
+                peer.ip(),
+                count_fail(&ctl, peer.ip())
             );
             err(
                 StatusCode::UNAUTHORIZED,
@@ -922,3 +921,7 @@ async fn sync(
     })
     .into_response()
 }
+
+#[cfg(test)]
+#[path = "http_tests.rs"]
+mod tests;

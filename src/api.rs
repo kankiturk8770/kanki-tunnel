@@ -18,6 +18,8 @@ pub const H_SIG: &str = "x-kanki-sig";
 
 /// A signed request is accepted this many seconds around the controller's clock
 pub const SIG_WINDOW_SECS: i64 = 60;
+/// What the controller tells an agent whose request is outside that window (the agent knows its clock is wrong by it)
+pub const CLOCK_ERROR: &str = "the request's time is too far from the controller's clock";
 /// Largest request body the controller reads (a sync with every status of a busy agent fits easily)
 pub const MAX_BODY: usize = 1 << 20;
 /// Longest name of an agent or a tunnel

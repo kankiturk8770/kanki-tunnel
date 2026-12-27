@@ -112,6 +112,24 @@ pub async fn enroll(url: &str, pin: &str, join: &str, path: &str) -> Result<Stri
     Ok(c.id)
 }
 
+/// Why the controller refused a sync, in words that say what to do about it
+fn refusal(status: reqwest::StatusCode, body: &str) -> String {
+    if status != reqwest::StatusCode::UNAUTHORIZED {
+        return format!(
+            "the controller answered {}: {}",
+            status,
+            body.chars().take(200).collect::<String>()
+        );
+    }
+    if body.contains(api::CLOCK_ERROR) {
+        return format!(
+            "this server's clock and the controller's differ by more than {} s: set the time here (timedatectl set-ntp true; timedatectl shows it); the tunnels keep running as they are",
+            api::SIG_WINDOW_SECS
+        );
+    }
+    "the controller does not know this agent any more (deleted, or enrolled again elsewhere): the tunnels keep running as they are; enroll again with a new join token".into()
+}
+
 /// One signed sync
 async fn sync_once(
     http: &reqwest::Client,
@@ -138,16 +156,9 @@ async fn sync_once(
         .await
         .map_err(|e| format!("cannot reach the controller: {}", e))?;
     let status = r.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err("the controller does not know this agent any more (deleted, or enrolled again elsewhere): the tunnels keep running as they are; enroll again with a new join token".into());
-    }
     if !status.is_success() {
         let body = r.text().await.unwrap_or_default();
-        return Err(format!(
-            "the controller answered {}: {}",
-            status,
-            body.chars().take(200).collect::<String>()
-        ));
+        return Err(refusal(status, &body));
     }
     let s: SyncResponse = r
         .json()
@@ -332,6 +343,50 @@ mod tests {
         let lines = (1..=tries_a_day).filter(|n| worth_saying(*n)).count();
         assert!(lines <= 150, "{}", lines);
         assert!(lines >= 24, "{}", lines);
+    }
+
+    /// A controller whose clock is `now`, on this machine; what one sync of an agent it does not know is told
+    async fn refused_by(now: fn() -> i64) -> String {
+        use crate::controller::{db::Db, http};
+        let db = std::sync::Arc::new(Db::memory().expect("db"));
+        let ctl = http::Ctl::new(db, "k".repeat(32), String::new(), String::new());
+        let app = http::router(std::sync::Arc::new(ctl.with_clock(now)))
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let c = Config {
+            url: format!("http://{}", l.local_addr().expect("addr")),
+            pin: String::new(),
+            id: "ir1".into(),
+            secret: "s".repeat(48),
+        };
+        let server = tokio::spawn(async move { axum::serve(l, app).await });
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .expect("client");
+        let req = SyncRequest {
+            version: api::VERSION.into(),
+            statuses: vec![],
+        };
+        let e = sync_once(&http, &c, &req).await.expect_err("refused");
+        server.abort();
+        e
+    }
+
+    /// A server whose clock is wrong is told so: it was sent looking for a deleted agent and a new join token
+    #[tokio::test]
+    async fn a_wrong_clock_is_not_called_a_deleted_agent() {
+        for now in [(|| crate::util::now() + 3600) as fn() -> i64, || {
+            crate::util::now() - 3600
+        }] {
+            let e = refused_by(now).await;
+            assert!(e.contains("clock") && !e.contains("enroll"), "{}", e);
+        }
+        let e = refused_by(crate::util::now).await;
+        assert!(e.contains("enroll again") && !e.contains("clock"), "{}", e);
     }
 
     #[test]
