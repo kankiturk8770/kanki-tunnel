@@ -20,7 +20,7 @@ install.sh agent --url https://HOST:7443 --pin <sha256> --join kt1.<id>.<token>
 install.sh update | rollback | uninstall
 ```
 
-Downloads are checked against the release's sha256 file; set `KT_PUBKEY` (minisign public key) to require the signature too. `KT_BIN=/path` installs a local build.
+Downloads are checked against the release's sha256 file and its minisign signature, and an older release is refused. The public key is in `install.sh` (`KT_PUBKEY`) and in the panel (`TUNNEL_KEY`), the secret one is the repository secret `MINISIGN_SECRET_KEY`: without it nothing is published. `KT_BIN=/path` installs a local build.
 
 The controller runs as the unprivileged `kanki-tunnel` user (state in `/var/lib/kanki-tunnel/controller`, settings in `/etc/kanki-tunnel/controller.env`, 0600). The agent runs as root because it owns the data plane (raw sockets, AmneziaWG, GRE/IPIP, ufw); its identity is `/etc/kanki-tunnel/agent.json` (0600) and its last specs are cached in `/var/lib/kanki-tunnel/specs.json`, so tunnels keep running while the controller is unreachable.
 

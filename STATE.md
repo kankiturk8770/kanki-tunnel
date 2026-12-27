@@ -1,7 +1,8 @@
 # STATE
 
-## 4.3.2 — a wrong clock is called a wrong clock
+## 4.3.2 — signed releases, and a wrong clock is called a wrong clock
 - `agent.rs` (`refusal`): a 401 over the time (`api::CLOCK_ERROR`, more than ±60 s) says that the clocks differ and what to do; it read «the controller does not know this agent any more», which sent people to enroll again.
+- Releases are signed: `scripts/sign.sh` (secret `MINISIGN_SECRET_KEY`, trusted comment `kanki-tunnel <version>`), and without a signature nothing is published. `install.sh` checks it with openssl (`KT_PUBKEY`) and refuses an older release; the panel and its server agents do the same with `TUNNEL_KEY` (panel 4.6.1). A new key goes into both repositories, the panel first. The CI job `signature` tests the check with real signatures and that the secret is the other half of the key.
 - `controller/http.rs`: wrong join tokens and wrong admin keys are counted by one function (`count_fail`, `locked_out`). `/v1/enroll` had its own count: after the first 10-minute lock an address was never locked again, and the table had no limit.
 
 ## 4.3.1 — whole packets inside a wrapped link, a firewall that closes nothing in doubt
@@ -39,5 +40,5 @@
 - Controller: axum over rustls, SQLite (WAL, FK, busy_timeout, `user_version` migrations), admin Bearer key with per-IP lockout, agent HMAC signatures with ±60 s window + nonce cache, one-time join tokens (only sha256 stored).
 - Agent: enroll → `/etc/kanki-tunnel/agent.json` (0600); sync every 5 s with bounded jittered backoff; specs cached for controller outages; ufw rules tracked in `/var/lib/kanki-tunnel/fw.json` (`want`/`opened`).
 - Transports kept: tcp (multi-link, absorbs tcpmux), wss, kcp, hq, h2, game, faketcp, awg, fwd. Removed: ws, quic, dual, cdn, kup, hy2 tunnels.
-- `install.sh` (controller / agent / update / rollback / uninstall) with sha256 (+ optional minisign) checks and hardened systemd units; CI in `.github/workflows/build.yml` publishes `kanki-tunnel-linux-amd64` on main.
+- `install.sh` (controller / agent / update / rollback / uninstall) with sha256 and minisign checks and hardened systemd units; CI in `.github/workflows/build.yml` publishes `kanki-tunnel-linux-amd64` on main.
 - Next (panel side): replace kanki-panel `src/tunnel` with an API client (TUNNEL_API_URL/KEY/PIN) and add `kanki-panel tunnel-export`; kanki-node's firewall guard must keep `want` from `/var/lib/kanki-tunnel/fw.json` open.

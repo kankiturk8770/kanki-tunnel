@@ -11,7 +11,7 @@
 #   install.sh uninstall   take the tunnels down and remove the services (the data stays)
 #
 # The program comes from the GitHub release (KT_REPO, tag KT_TAG) and is checked against its
-# sha256 file; with KT_PUBKEY set (a minisign public key) its signature is required as well.
+# sha256 file and its signature (KT_PUBKEY, a minisign public key: a release of your own needs your own).
 # KT_BIN=/path/to/kanki-tunnel installs a program built or copied by hand instead.
 # GH_TOKEN is needed only while the repository is private.
 set -euo pipefail
@@ -19,7 +19,9 @@ set -euo pipefail
 KT_REPO="${KT_REPO:-kankiturk8770/kanki-tunnel}"
 KT_TAG="${KT_TAG:-latest}"
 KT_BIN="${KT_BIN:-}"
-KT_PUBKEY="${KT_PUBKEY:-}"
+# the key every release is signed with (the secret half is a secret of the repository); the panel and its server
+# agents hold the same one (kanki-panel: src/core/release.rs, TUNNEL_KEY)
+KT_PUBKEY="${KT_PUBKEY:-RWSqUgWyTT9NUrzBUToxRNh1fkFZIj7o2m/63LT9JwKxjgrn4gMok9BJ}"
 GH_TOKEN="${GH_TOKEN:-}"
 
 BIN=/usr/local/bin/kanki-tunnel
@@ -126,6 +128,51 @@ print(next((str(a["id"]) for a in r.get("assets",[]) if a.get("name")==sys.argv[
     -o "$dest" "https://api.github.com/repos/${KT_REPO}/releases/assets/${id}"
 }
 
+# verify_signature <file> <file.minisig>: the check of minisign with openssl (version 3, as every system has that runs
+# the program): the signature of the file (BLAKE2b-512, then Ed25519) and the one of its trusted comment, both by
+# KT_PUBKEY. Prints the trusted comment ("kanki-tunnel 4.3.2"); fails without a word on stdout.
+verify_signature() {
+  local file="$1" msig="$2" w="$TMP/sig" comment
+  mkdir -p "$w"
+  printf '%s' "$KT_PUBKEY" | base64 -d >"$w/pub" || return 1
+  sed -n 2p "$msig" | base64 -d >"$w/sig" || return 1
+  sed -n 4p "$msig" | base64 -d >"$w/global" || return 1
+  comment="$(sed -n '3s/^trusted comment: //p' "$msig")"
+  [[ "$(stat -c %s "$w/pub")" == 42 && "$(head -c 2 "$w/pub")" == Ed ]] || return 1
+  [[ "$(stat -c %s "$w/sig")" == 74 && "$(head -c 2 "$w/sig")" == ED ]] || return 1
+  [[ "$(stat -c %s "$w/global")" == 64 && -n "$comment" ]] || return 1
+  # the number of the key, in both
+  cmp -s <(tail -c +3 "$w/pub" | head -c 8) <(tail -c +3 "$w/sig" | head -c 8) || return 1
+  # an Ed25519 key as openssl reads it (SubjectPublicKeyInfo)
+  { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; tail -c 32 "$w/pub"; } >"$w/key"
+  tail -c 64 "$w/sig" >"$w/sig64"
+  openssl dgst -blake2b512 -binary "$file" >"$w/hash" || return 1
+  { cat "$w/sig64"; printf '%s' "$comment"; } >"$w/signed"
+  openssl pkeyutl -verify -pubin -keyform DER -inkey "$w/key" -rawin -in "$w/hash" -sigfile "$w/sig64" >&2 || return 1
+  openssl pkeyutl -verify -pubin -keyform DER -inkey "$w/key" -rawin -in "$w/signed" -sigfile "$w/global" >&2 || return 1
+  printf '%s\n' "$comment"
+}
+
+# older <a> <b>: version a comes before version b
+older() {
+  [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" == "$1" ]]
+}
+
+# check_signature <file> <file.minisig>: signed by KT_PUBKEY as kanki-tunnel, and not an old release put up again
+check_signature() {
+  local comment version have
+  command -v openssl >/dev/null || die "openssl is missing (it checks the program's signature): apt-get install openssl"
+  comment="$(verify_signature "$1" "$2")" || die "bad signature: the download is refused"
+  [[ "$comment" =~ ^kanki-tunnel\ ([0-9]+\.[0-9]+\.[0-9]+)( |$) ]] || die "the signature is not one of a kanki-tunnel release"
+  version="${BASH_REMATCH[1]}"
+  if [[ -x "$BIN" ]] && have="$("$BIN" version)"; then
+    have="${have#kanki-tunnel }"
+    if older "$version" "$have"; then
+      die "the release (${version}) is older than the program here (${have}): not installed (rollback goes back one)"
+    fi
+  fi
+}
+
 # fetch_program <dest>: a checked program at <dest>
 fetch_program() {
   local dest="$1"
@@ -139,11 +186,8 @@ fetch_program() {
     download "$name" "$TMP/$name" || die "download failed (a private repository needs GH_TOKEN)"
     download "${name}.sha256" "$TMP/${name}.sha256" || die "the checksum file could not be downloaded"
     (cd "$TMP" && sha256sum -c --status "${name}.sha256") || die "checksum mismatch: the download is refused"
-    if [[ -n "$KT_PUBKEY" ]]; then
-      command -v minisign >/dev/null || die "KT_PUBKEY is set but minisign is not installed"
-      download "${name}.minisig" "$TMP/${name}.minisig" || die "the signature could not be downloaded"
-      minisign -Vq -P "$KT_PUBKEY" -m "$TMP/$name" -x "$TMP/${name}.minisig" || die "bad signature: the download is refused"
-    fi
+    download "${name}.minisig" "$TMP/${name}.minisig" || die "the signature could not be downloaded"
+    check_signature "$TMP/$name" "$TMP/${name}.minisig"
     install -m 0755 "$TMP/$name" "$dest"
   fi
   "$dest" version >/dev/null || die "the new program does not run on this machine"

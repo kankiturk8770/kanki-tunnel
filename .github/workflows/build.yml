@@ -32,7 +32,7 @@ jobs:
           fi
 
       - name: Shell
-        run: shellcheck install.sh
+        run: shellcheck install.sh scripts/signature_test.sh
 
       - name: Format
         run: |
@@ -77,6 +77,8 @@ jobs:
           set -euo pipefail
           cp target/release/kanki-tunnel kanki-tunnel-linux-amd64
           sha256sum kanki-tunnel-linux-amd64 > kanki-tunnel-linux-amd64.sha256
+          # "kanki-tunnel 4.3.2": signed with the program, so an old release cannot be put up as a new one
+          ./kanki-tunnel-linux-amd64 version > version.txt
 
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main'
@@ -85,7 +87,29 @@ jobs:
           path: |
             kanki-tunnel-linux-amd64
             kanki-tunnel-linux-amd64.sha256
+            version.txt
           retention-days: 3
+
+  # the installer's own check of a signature, and that the secret of this repository is the other half of the key the
+  # servers check (a release signed with another one would be refused by every server)
+  signature:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: The installer refuses what is not signed
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq >/dev/null
+          sudo apt-get install -y -qq minisign >/dev/null
+          bash scripts/signature_test.sh
+      # a pull request from a fork has no secrets
+      - name: The key of this repository
+        if: github.event_name != 'pull_request'
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: bash scripts/sign.sh install.sh "key test"
 
   # every transport for real between two servers, also with the release the servers run now on one end
   live:
@@ -93,12 +117,16 @@ jobs:
     uses: ./.github/workflows/live.yml
 
   publish:
-    needs: [build, live]
+    needs: [build, live, signature]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
           name: release
@@ -106,27 +134,15 @@ jobs:
       - name: Check the files
         run: sha256sum -c kanki-tunnel-linux-amd64.sha256
 
-      # with the secret MINISIGN_SECRET_KEY (minisign -G -W) the program is signed; installers that set
-      # KT_PUBKEY refuse it unsigned
+      # no signature, no release: the panel, its server agents and install.sh refuse an unsigned program
       - name: Sign
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
         run: |
           set -euo pipefail
-          if [ -z "${MINISIGN_SECRET_KEY:-}" ]; then
-            echo "::warning::MINISIGN_SECRET_KEY is not set: the release is checksummed but not signed"
-            exit 0
-          fi
           sudo apt-get update -qq >/dev/null
           sudo apt-get install -y -qq minisign >/dev/null
-          key=$(mktemp)
-          trap 'rm -f "$key"' EXIT
-          if printf '%s\n' "$MINISIGN_SECRET_KEY" | head -n1 | grep -q '^untrusted comment:'; then
-            printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
-          else
-            printf 'untrusted comment: minisign secret key\n%s\n' "$MINISIGN_SECRET_KEY" > "$key"
-          fi
-          minisign -S -s "$key" -m kanki-tunnel-linux-amd64 -x kanki-tunnel-linux-amd64.minisig
+          bash scripts/sign.sh kanki-tunnel-linux-amd64 "$(cat version.txt)"
 
       - name: Publish (tag "latest")
         uses: softprops/action-gh-release@v2
@@ -138,4 +154,4 @@ jobs:
             kanki-tunnel-linux-amd64
             kanki-tunnel-linux-amd64.sha256
             kanki-tunnel-linux-amd64.minisig
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
