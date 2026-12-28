@@ -3,6 +3,8 @@
 ## 4.3.3 — the exit of a kernel tunnel starts nothing towards the entry
 - `awg` (`ENTRY_ISOLATION`): on the entry only answers and ping come in from the tunnel interface, in INPUT and in FORWARD; everything else is dropped. Until now the exit reached every open port of the entry server and the networks behind it. `kfwd` (GRE): INPUT was closed since 3.85, FORWARD is too now. The exit's side stays as it was.
 - The new rules restart an `awg` interface once, when its server is updated. Live: `one_way` in `tunnels_live.py` (part `kernel`).
+- Nothing that fails for a moment stays: `fw.rs` says «left» also when ufw did not answer or did not take a rule, and `Again` asks once more after 5 s, then ever less often up to 10 min (a new tunnel's port stayed closed until the next change). `kfwd::peer_of`: a name that does not resolve now keeps its last address (the running tunnel was taken down). `State::clear_err`: «port N is busy» goes once the port is bound.
+- `agent.rs` (`body`): the controller's answers are read up to `MAX_ANSWER` (8 MiB). `install.sh update` to the version that is there already keeps `.prev`: a rollback after it went nowhere.
 
 ## 4.3.2 — signed releases, and a wrong clock is called a wrong clock
 - `agent.rs` (`refusal`): a 401 over the time (`api::CLOCK_ERROR`, more than ±60 s) says that the clocks differ and what to do; it read «the controller does not know this agent any more», which sent people to enroll again.

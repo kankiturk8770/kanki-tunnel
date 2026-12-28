@@ -1,9 +1,10 @@
 //! `kanki-tunnel run <file>`: the engine without a controller. The file lists the specs of this machine
 //! (a JSON array, or {"specs": [...]}); SIGHUP reads it again, SIGTERM / SIGINT stop.
 use crate::tunnel::engine::{Manager, Spec, TRANSPORTS};
+use std::time::{Duration, Instant};
 
 /// how often the kernel tunnels are looked at again
-const TEND_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+const TEND_EVERY: Duration = Duration::from_secs(15);
 
 /// The specs in `path`, checked
 pub fn read(path: &str) -> Result<Vec<Spec>, String> {
@@ -58,8 +59,9 @@ pub async fn run(path: &str) -> Result<(), String> {
     let mgr = Manager::default();
     let specs = read(path)?;
     eprintln!("kanki-tunnel run: {} tunnel(s) from {}", specs.len(), path);
-    // ports the firewall could not judge yet: asked again with every look at the tunnels
-    let mut fw_left = apply(&mgr, specs.clone()).await;
+    // what the firewall has not taken yet
+    let mut fw_again = crate::fw::Again::default();
+    fw_again.note(apply(&mgr, specs.clone()).await, Instant::now());
     let mut specs = specs;
     let mut hup = signal(SignalKind::hangup()).map_err(|e| format!("SIGHUP: {}", e))?;
     let stop = crate::util::stop_signal();
@@ -71,14 +73,15 @@ pub async fn run(path: &str) -> Result<(), String> {
             _ = &mut stop => break,
             _ = tend.tick() => {
                 mgr.tend();
-                if fw_left {
-                    fw_left = crate::fw::keep(specs.clone()).await;
+                if fw_again.due(Instant::now()) {
+                    let left = crate::fw::keep(specs.clone()).await;
+                    fw_again.note(left, Instant::now());
                 }
             }
             _ = hup.recv() => match read(path) {
                 Ok(s) => {
                     eprintln!("kanki-tunnel run: {} read again ({} tunnel(s))", path, s.len());
-                    fw_left = apply(&mgr, s.clone()).await;
+                    fw_again.note(apply(&mgr, s.clone()).await, Instant::now());
                     specs = s;
                 }
                 Err(e) => eprintln!("kanki-tunnel run: {} (the running tunnels stay)", e),

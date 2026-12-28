@@ -5,7 +5,7 @@ use crate::api::{self, EnrollRequest, EnrollResponse, SyncRequest, SyncResponse}
 use crate::tunnel::engine::{Manager, Spec};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const CONFIG: &str = "/etc/kanki-tunnel/agent.json";
 const CACHE: &str = "/var/lib/kanki-tunnel/specs.json";
@@ -19,6 +19,10 @@ const EVERY_RANGE: (u64, u64) = (2, 60);
 const QUIET_FAILS: u32 = 10;
 /// most specs an agent takes from one answer
 const MAX_SPECS: usize = 512;
+/// The longest answer that is read: 512 tunnels are a few hundred KiB
+const MAX_ANSWER: usize = 8 << 20;
+/// … and the longest refusal
+const MAX_REFUSAL: usize = 64 << 10;
 
 /// The agent's identity (0600: it holds the secret)
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -68,6 +72,33 @@ fn url_ok(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The body of an answer, at most `max` bytes of it
+async fn body(mut r: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
+    let mut got = vec![];
+    while let Some(part) = r.chunk().await.map_err(|e| e.to_string())? {
+        if got.len() + part.len() > max {
+            return Err(format!("it is longer than {} bytes", max));
+        }
+        got.extend_from_slice(&part);
+    }
+    Ok(got)
+}
+
+/// What the controller answered, read whole
+async fn answer<T: serde::de::DeserializeOwned>(r: reqwest::Response) -> Result<T, String> {
+    let b = body(r, MAX_ANSWER).await;
+    b.and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+        .map_err(|e| format!("the controller's answer: {}", e))
+}
+
+/// The words of a refusal (what broke off or is no refusal of ours says why itself)
+async fn why(r: reqwest::Response) -> String {
+    match body(r, MAX_REFUSAL).await {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) => format!("(its reason cannot be read: {})", e),
+    }
+}
+
 /// Takes the join token and writes the agent's identity to `path`
 pub async fn enroll(url: &str, pin: &str, join: &str, path: &str) -> Result<String, String> {
     let url = url.trim_end_matches('/').to_string();
@@ -85,17 +116,13 @@ pub async fn enroll(url: &str, pin: &str, join: &str, path: &str) -> Result<Stri
         .map_err(|e| format!("cannot reach the controller at {}: {}", url, e))?;
     let status = r.status();
     if !status.is_success() {
-        let body = r.text().await.unwrap_or_default();
         return Err(format!(
             "the controller refused the join token ({}): {}",
             status,
-            body.chars().take(200).collect::<String>()
+            why(r).await.chars().take(200).collect::<String>()
         ));
     }
-    let e: EnrollResponse = r
-        .json()
-        .await
-        .map_err(|e| format!("the controller's answer: {}", e))?;
+    let e: EnrollResponse = answer(r).await?;
     let c = Config {
         url,
         pin,
@@ -157,13 +184,9 @@ async fn sync_once(
         .map_err(|e| format!("cannot reach the controller: {}", e))?;
     let status = r.status();
     if !status.is_success() {
-        let body = r.text().await.unwrap_or_default();
-        return Err(refusal(status, &body));
+        return Err(refusal(status, &why(r).await));
     }
-    let s: SyncResponse = r
-        .json()
-        .await
-        .map_err(|e| format!("the controller's answer: {}", e))?;
+    let s: SyncResponse = answer(r).await?;
     if s.specs.len() > MAX_SPECS {
         return Err(format!(
             "the controller sent {} tunnels (at most {})",
@@ -243,11 +266,11 @@ pub async fn run(path: &str) -> Result<(), String> {
         c.url
     );
     let mut last: Option<Vec<Spec>> = None;
-    // ports the firewall could not judge yet
-    let mut fw_left = false;
+    // what the firewall has not taken yet
+    let mut fw_again = crate::fw::Again::default();
     if let Some(specs) = load_cache() {
         eprintln!("agent: starting {} saved tunnel(s)", specs.len());
-        fw_left = apply(&mgr, specs.clone()).await;
+        fw_again.note(apply(&mgr, specs.clone()).await, Instant::now());
         last = Some(specs);
     }
     let stop = crate::util::stop_signal();
@@ -276,7 +299,7 @@ pub async fn run(path: &str) -> Result<(), String> {
                 if last.as_ref() != Some(&s.specs) {
                     eprintln!("agent: {} tunnel(s) from the controller", s.specs.len());
                     save_cache(&s.specs);
-                    fw_left = apply(&mgr, s.specs.clone()).await;
+                    fw_again.note(apply(&mgr, s.specs.clone()).await, Instant::now());
                     fw_seen = crate::fw::stamp();
                     last = Some(s.specs);
                 }
@@ -298,9 +321,10 @@ pub async fn run(path: &str) -> Result<(), String> {
         // what other programs undo is put back, with or without a controller: interfaces and rules of the
         // kernel tunnels, and the ports of a firewall that was turned on or changed since
         mgr.tend();
-        let look = fw_left || fw_seen != crate::fw::stamp();
+        let look = fw_again.due(Instant::now()) || fw_seen != crate::fw::stamp();
         if let Some(specs) = last.as_ref().filter(|_| look) {
-            fw_left = crate::fw::keep(specs.clone()).await;
+            let left = crate::fw::keep(specs.clone()).await;
+            fw_again.note(left, Instant::now());
             fw_seen = crate::fw::stamp();
         }
     }
@@ -374,6 +398,39 @@ mod tests {
         let e = sync_once(&http, &c, &req).await.expect_err("refused");
         server.abort();
         e
+    }
+
+    /// An answer that does not end is not taken into the memory of a small server
+    #[tokio::test]
+    async fn an_answer_is_read_only_up_to_its_limit() {
+        use axum::routing::get;
+        let whole = r#"{"id":"a1","secret":"s"}"#;
+        let app = axum::Router::new()
+            .route("/whole", get(move || async move { whole }))
+            .route(
+                "/long",
+                get(|| async { format!("\"{}\"", "x".repeat(MAX_ANSWER)) }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let at = l.local_addr().expect("addr");
+        let server = tokio::spawn(async move { axum::serve(l, app).await });
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .expect("client");
+        let of = |p: &str| http.get(format!("http://{}/{}", at, p)).send();
+        let e: EnrollResponse = answer(of("whole").await.expect("sent"))
+            .await
+            .expect("whole");
+        assert_eq!((e.id.as_str(), e.secret.as_str()), ("a1", "s"));
+        let long: Result<String, String> = answer(of("long").await.expect("sent")).await;
+        assert!(long.expect_err("too long").contains("longer than"));
+        let said = why(of("long").await.expect("sent")).await;
+        assert!(said.contains("longer than"), "{}", &said[..40]);
+        server.abort();
     }
 
     /// A server whose clock is wrong is told so: it was sent looking for a deleted agent and a new join token

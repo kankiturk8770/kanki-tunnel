@@ -17,11 +17,15 @@ const MAX_USER_TCP: usize = 4096;
 
 pub async fn tcp(bind: String, port: u16, target: String, state: Arc<State>) {
     let addr = host_port(&bind, port);
+    let busy = format!("TCP port {} is busy", port);
     let l = loop {
         match crate::sys::bind_port(|| TcpListener::bind(&addr)).await {
-            Ok(l) => break l,
+            Ok(l) => {
+                state.clear_err(&busy);
+                break l;
+            }
             Err(e) => {
-                state.set_err(format!("TCP port {} is busy: {}", port, e));
+                state.set_err(format!("{}: {}", busy, e));
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }
@@ -128,14 +132,16 @@ impl Flows {
 
 pub async fn udp(bind: String, port: u16, target: String, state: Arc<State>) {
     let addr = host_port(&bind, port);
+    let busy = format!("UDP port {} is busy", port);
     let sock = loop {
         match crate::sys::bind_port(|| UdpSocket::bind(&addr)).await {
             Ok(s) => {
+                state.clear_err(&busy);
                 crate::sys::deep_buffers(&s);
                 break Arc::new(s);
             }
             Err(e) => {
-                state.set_err(format!("UDP port {} is busy: {}", port, e));
+                state.set_err(format!("{}: {}", busy, e));
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }
@@ -279,6 +285,35 @@ mod tests {
         assert!(stalled.is_alive(), "a short stall ends no link");
         // the replies find their users: a flow is entered once, when it begins
         assert_eq!(state.shared.udp_back.read().unwrap().len(), 16);
+        serve.abort();
+    }
+
+    /// A user port another program held for a while: the status says so until the tunnel has it, not longer
+    #[tokio::test(start_paused = true)]
+    async fn a_port_that_is_free_again_is_no_error_any_more() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let state = Arc::new(State::new(Arc::new(Shared::default())));
+        let serve = tokio::spawn(tcp("127.0.0.1".into(), port, "x:1".into(), state.clone()));
+        let about = format!("TCP port {port} is busy");
+        // (the time is not real: ten minutes pass at once)
+        let until = |done: fn(&str, &str) -> bool| {
+            let (state, about) = (state.clone(), about.clone());
+            tokio::time::timeout(Duration::from_secs(600), async move {
+                while !done(&state.err(), &about) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+        };
+        until(|e, about| e.starts_with(about))
+            .await
+            .expect("it says so");
+        drop(holder);
+        until(|e, _| e.is_empty()).await.expect("no error any more");
+        // another fault is not taken for this one
+        state.set_err("the exit did not answer");
+        state.clear_err(&about);
+        assert_eq!(state.err(), "the exit did not answer");
         serve.abort();
     }
 

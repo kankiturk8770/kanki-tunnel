@@ -10,6 +10,7 @@ use crate::api::link_protos;
 use crate::tunnel::engine::{parse_ports, Spec};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 pub const STATE: &str = "/var/lib/kanki-tunnel/fw.json";
 /// the Kanki node's own firewall state (read only)
@@ -223,8 +224,8 @@ fn plan(
     (want, close)
 }
 
-/// Opens what the specs need and closes what this agent opened and nothing needs any more. true = a port could not be
-/// judged (the node's state is being changed, or damaged): to be called again. Blocking.
+/// Opens what the specs need and closes what this agent opened and nothing needs any more. true = something is left (ufw
+/// did not answer or did not take a rule, or the node's state is being changed or damaged): to be called again. Blocking.
 fn sync(specs: &[Spec]) -> bool {
     let run = |args: &[&str]| crate::sys::run("ufw", args, UFW_SECS);
     let ufw: Option<Ufw> = if crate::sys::have("ufw") {
@@ -246,6 +247,35 @@ pub async fn keep(specs: Vec<Spec>) -> bool {
     }
 }
 
+/// When the firewall is to be asked again after a round that left something: soon at first, then less and less often, so
+/// one that never takes a rule does not fill the log
+#[derive(Default)]
+pub struct Again {
+    fails: u32,
+    at: Option<Instant>,
+}
+
+/// The first wait, and the longest
+const AGAIN_FIRST: Duration = Duration::from_secs(5);
+const AGAIN_LAST: Duration = Duration::from_secs(600);
+
+impl Again {
+    /// What a round at `now` said (`keep`)
+    pub fn note(&mut self, left: bool, now: Instant) {
+        if !left {
+            *self = Again::default();
+            return;
+        }
+        let wait = AGAIN_FIRST.saturating_mul(1 << self.fails.min(16));
+        self.at = Some(now + wait.min(AGAIN_LAST));
+        self.fails = self.fails.saturating_add(1);
+    }
+
+    pub fn due(&self, now: Instant) -> bool {
+        self.at.is_some_and(|t| now >= t)
+    }
+}
+
 fn sync_in(f: &Files, want: &BTreeSet<String>, ssh: &BTreeSet<u16>, ufw: Option<Ufw>) -> bool {
     // the state is read, changed and written by one process at a time
     let lock = std::path::Path::new(f.own)
@@ -262,7 +292,7 @@ fn sync_in(f: &Files, want: &BTreeSet<String>, ssh: &BTreeSet<u16>, ufw: Option<
     let node = node_rules(f.node);
     let nobody = BTreeSet::new();
     let (want, mut close) = plan(&st, want, ssh, node.as_ref().map_or(&nobody, |n| &n.0));
-    let left = !close.is_empty() && node.is_none();
+    let mut left = !close.is_empty() && node.is_none();
     if !whole || node.is_none() {
         close.clear();
     }
@@ -273,16 +303,23 @@ fn sync_in(f: &Files, want: &BTreeSet<String>, ssh: &BTreeSet<u16>, ufw: Option<
         }
         return false;
     };
+    // (4.3.3: one that was busy for a moment was taken for one that is off: a new tunnel's port stayed closed)
     let active = asked(ufw, &["status"]);
+    left |= active.is_none();
     if let Some(status) = active.as_deref().filter(|s| s.contains("Status: active")) {
         for r in &want {
             let open = status
                 .lines()
                 .any(|l| l.split_whitespace().next() == Some(r.as_str()) && l.contains("ALLOW"));
             // a rule that is there already is not this agent's (the owner's, the node's): it is never closed here
-            if !open && asked(ufw, &["allow", r]).is_some() {
+            if open {
+                continue;
+            }
+            if asked(ufw, &["allow", r]).is_some() {
                 eprintln!("firewall: opened {}", r);
                 st.opened.insert(r.clone());
+            } else {
+                left = true;
             }
         }
     }
@@ -290,6 +327,8 @@ fn sync_in(f: &Files, want: &BTreeSet<String>, ssh: &BTreeSet<u16>, ufw: Option<
         if asked(ufw, &["delete", "allow", &r]).is_some() {
             eprintln!("firewall: closed {} (no tunnel needs it)", r);
             st.opened.remove(&r);
+        } else {
+            left = true;
         }
     }
     st.want = want;
@@ -330,6 +369,8 @@ mod tests {
         own: String,
         node: String,
         told: std::cell::RefCell<Vec<String>>,
+        /// the first word of what this ufw fails at
+        fails: std::cell::Cell<&'static str>,
     }
 
     impl Bench {
@@ -341,6 +382,7 @@ mod tests {
                 own: at("fw.json"),
                 node: at("node/fw.json"),
                 told: Default::default(),
+                fails: Default::default(),
                 dir,
             }
         }
@@ -350,7 +392,7 @@ mod tests {
                 if a != ["status"] {
                     self.told.borrow_mut().push(a.join(" "));
                 }
-                (true, "Status: active\n".to_string())
+                (a[0] != self.fails.get(), "Status: active\n".to_string())
             };
             let f = Files {
                 own: &self.own,
@@ -400,6 +442,45 @@ mod tests {
             .iter()
             .any(|t| t.contains("443/tcp") && !t.contains("8443")));
         assert_eq!(b.opened(), set(&["443/tcp", "9000/udp"]));
+    }
+
+    /// ufw is busy for a moment (another program holds its lock): the round says that something is left, and the next
+    /// one does it
+    #[test]
+    fn what_ufw_did_not_take_is_asked_again() {
+        let b = Bench::new();
+        for fails in ["status", "allow"] {
+            b.fails.set(fails);
+            assert!(b.sync(&["443/tcp"]).0, "{} failed", fails);
+            assert_eq!(b.opened(), set(&[]));
+        }
+        b.fails.set("");
+        assert_eq!(b.sync(&["443/tcp"]), (false, vec!["allow 443/tcp".into()]));
+        b.fails.set("delete");
+        assert!(b.sync(&[]).0);
+        assert_eq!(b.opened(), set(&["443/tcp"]), "it is still open");
+        b.fails.set("");
+        assert_eq!(b.sync(&[]), (false, vec!["delete allow 443/tcp".into()]));
+        assert_eq!(b.opened(), set(&[]));
+    }
+
+    #[test]
+    fn a_firewall_that_never_takes_a_rule_is_asked_less_and_less() {
+        let t0 = Instant::now();
+        let after = |s: u64| t0 + Duration::from_secs(s);
+        let mut a = Again::default();
+        assert!(!a.due(after(9999)), "nothing is left");
+        a.note(true, t0);
+        assert!(!a.due(after(4)) && a.due(after(5)));
+        a.note(true, t0);
+        assert!(!a.due(after(9)) && a.due(after(10)));
+        (0..100).for_each(|_| a.note(true, t0));
+        assert!(!a.due(after(599)) && a.due(after(600)));
+        // it took them: the next fault is looked at soon again
+        a.note(false, t0);
+        assert!(!a.due(after(9999)));
+        a.note(true, t0);
+        assert!(a.due(after(5)));
     }
 
     #[test]

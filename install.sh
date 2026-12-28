@@ -193,11 +193,11 @@ fetch_program() {
   "$dest" version >/dev/null || die "the new program does not run on this machine"
 }
 
-# put the program in place; the one before it stays as .prev (rollback)
+# put the program in place; the one before it stays as .prev (rollback), also when this one is installed once more
 place_program() {
   local new="${BIN}.new"
   fetch_program "$new"
-  if [[ -f "$BIN" ]]; then
+  if [[ -f "$BIN" ]] && ! cmp -s "$BIN" "$new"; then
     cp -p "$BIN" "$PREV"
   fi
   mv -f "$new" "$BIN"

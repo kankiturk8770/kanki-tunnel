@@ -799,15 +799,37 @@ fn gre_links(want: &[(FwdSpec, Ipv4Addr)]) -> HashMap<String, String> {
     err
 }
 
+/// Where the other server of each tunnel in `last` was in the last round
+fn known_peers(last: Option<&Vec<FwdSpec>>, peers: &HashMap<String, Ipv4Addr>) -> Known {
+    last.into_iter()
+        .flatten()
+        .filter_map(|w| Some((w.peer.clone(), *peers.get(&w.tid)?)))
+        .filter(|(_, ip)| !ip.is_unspecified())
+        .collect()
+}
+
+/// the other server's name -> its address
+type Known = HashMap<String, Ipv4Addr>;
+
+/// The address of the other server of `w`, given what its name says `now`: a name server that does not answer for a
+/// moment is no reason to take a running tunnel's rules and link away, so the last address stays until there is another
+/// (4.3.3). None = it is not known.
+fn peer_of(w: &FwdSpec, now: Option<Ipv4Addr>, last: &Known) -> Option<Ipv4Addr> {
+    now.or_else(|| last.get(&w.peer).copied())
+        // the exit of a nat tunnel never needs the entry's address
+        .or_else(|| (!w.gre() && w.role == "exit").then_some(Ipv4Addr::UNSPECIFIED))
+}
+
 fn reconcile() {
-    let want = guard().want.clone();
+    let (want, last) = {
+        let g = guard();
+        (g.want.clone(), known_peers(g.applied.as_ref(), &g.peers))
+    };
     let mut errors: HashMap<String, String> = HashMap::new();
     let mut ready: Vec<(FwdSpec, Ipv4Addr)> = vec![];
     for w in &want {
-        match resolve(&w.peer) {
+        match peer_of(w, resolve(&w.peer), &last) {
             Some(ip) => ready.push((w.clone(), ip)),
-            // the exit of a nat tunnel never needs the entry's address
-            None if !w.gre() && w.role == "exit" => ready.push((w.clone(), Ipv4Addr::UNSPECIFIED)),
             None => {
                 errors.insert(
                     w.tid.clone(),
@@ -1132,6 +1154,36 @@ pub fn statuses() -> Vec<super::engine::Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The name of the other server is not answered for a moment: the running tunnel keeps its address. A tunnel that
+    /// was changed to another name never gets the old one's
+    #[test]
+    fn a_name_that_is_not_answered_keeps_its_last_address() {
+        let at = |peer: &str, role: &str, mode: &str| FwdSpec {
+            tid: "t1".into(),
+            role: role.into(),
+            mode: mode.into(),
+            peer: peer.into(),
+            n: 1,
+            ..Default::default()
+        };
+        let (old, new) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2));
+        let entry = at("de.example.com", "entry", "gre");
+        let peers = HashMap::from([("t1".to_string(), old)]);
+        let last = known_peers(Some(&vec![entry.clone()]), &peers);
+        assert_eq!(peer_of(&entry, None, &last), Some(old));
+        assert_eq!(peer_of(&entry, Some(new), &last), Some(new));
+        let moved = at("fi.example.com", "entry", "gre");
+        assert_eq!(peer_of(&moved, None, &last), None);
+        // one that was never known: an error for a tunnel that needs it, nothing to wait for on the exit of a nat one
+        let none = known_peers(None, &peers);
+        assert_eq!(peer_of(&entry, None, &none), None);
+        let exit = at("ir.example.com", "exit", "nat");
+        assert_eq!(peer_of(&exit, None, &none), Some(Ipv4Addr::UNSPECIFIED));
+        // and that placeholder is no address to remember
+        let peers = HashMap::from([("t1".to_string(), Ipv4Addr::UNSPECIFIED)]);
+        assert!(known_peers(Some(&vec![exit]), &peers).is_empty());
+    }
 
     fn joined(r: &[Rule]) -> Vec<String> {
         r.iter()

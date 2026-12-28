@@ -237,6 +237,17 @@ impl State {
     pub(super) fn set_err(&self, e: impl ToString) {
         *self.error.lock().unwrap_or_else(|e| e.into_inner()) = e.to_string();
     }
+    /// What is wrong now ("" = nothing)
+    pub(super) fn err(&self) -> String {
+        self.error.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    /// What `set_err` was given is over, when it began with `about`
+    pub(super) fn clear_err(&self, about: &str) {
+        let mut e = self.error.lock().unwrap_or_else(|e| e.into_inner());
+        if e.starts_with(about) {
+            e.clear();
+        }
+    }
     pub(super) fn add(&self, s: Arc<Session>) {
         let mut v = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         // checked under the same lock `stop` drains under: either it is drained, or it is never kept; the other
@@ -465,12 +476,7 @@ impl Running {
             tx_bytes: sh.tx_bytes.load(Ordering::Relaxed),
             streams: sh.streams.load(Ordering::Relaxed),
             udp_flows: sh.udp_back.read().unwrap_or_else(|e| e.into_inner()).len(),
-            error: self
-                .state
-                .error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            error: self.state.err(),
             since: alive.iter().map(|s| s.since).min().unwrap_or(0) / 1000,
             transport: self.spec.transport.clone(),
             listening: self.spec.listens(),
@@ -548,12 +554,7 @@ async fn accept_loop(spec: &Arc<Spec>, state: &Arc<State>, hs_slots: &Arc<tokio:
         }
     };
     *state.door.lock().unwrap_or_else(|e| e.into_inner()) = Some(bag);
-    {
-        let mut e = state.error.lock().unwrap_or_else(|e| e.into_inner());
-        if e.starts_with("cannot listen") {
-            e.clear();
-        }
-    }
+    state.clear_err("cannot listen");
     loop {
         let (raw, peer) = match l.accept().await {
             Ok(x) => x,
@@ -808,11 +809,7 @@ async fn probe_task(state: Arc<State>) {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let Some(s) = sess else {
-        let e = state
-            .error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let e = state.err();
         *state.probe.lock().unwrap_or_else(|e| e.into_inner()) = Some(
             serde_json::json!({"done": true, "failed": true,
             "error": if e.is_empty() { "no connection (is the test port open in the firewall?)".to_string() } else { e }}),

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The installer's check of a signature, against real signatures of minisign made with a key of this moment.
+# The installer's check of a signature, against real signatures of minisign made with a key of this moment, and what
+# it keeps to go back to.
 # usage: scripts/signature_test.sh   (needs minisign and openssl 3)
 set -euo pipefail
 
@@ -71,4 +72,23 @@ try "the signature of another program" no 4.3.1 "$T/prog" "$T/elsewhere"
 try "a signature of the old kind" no 4.3.1 "$T/prog" "$T/legacy"
 try "an empty signature" no 4.3.1 "$T/prog" "$T/empty"
 try "a page instead of a signature" no 4.3.1 "$T/prog" "$T/junk"
+
+# what stays to go back to: the program before the present one, also after the present one was installed twice
+for v in 4.3.1 4.3.2; do
+  printf '#!/bin/sh\necho kanki-tunnel %s\n' "$v" >"$T/v$v"
+done
+cat >"$T/place.sh" <<'SH'
+source "$1/lib.sh"
+BIN="$1/bin" PREV="$1/bin.prev" KT_BIN="$2"
+place_program
+SH
+for v in 4.3.1 4.3.2 4.3.2; do
+  bash "$T/place.sh" "$T" "$T/v$v" >/dev/null
+done
+if cmp -s "$T/bin" "$T/v4.3.2" && cmp -s "$T/bin.prev" "$T/v4.3.1"; then
+  echo "ok    an update to the same version keeps the way back"
+else
+  echo "WRONG an update to the same version keeps the way back"
+  fails=$((fails + 1))
+fi
 exit "$((fails > 0))"
