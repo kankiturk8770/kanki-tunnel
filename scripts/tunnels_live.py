@@ -616,6 +616,50 @@ def one_case(name: str, spec: dict[str, Any], deep: bool) -> None:
     check(f"{name}: leaves nothing behind", bool(left), leftovers(tid) if not left else "")
 
 
+def one_way() -> None:
+    """The far server of a kernel tunnel starts nothing through it: not on the entry server, not on what is behind it"""
+    print("\n== the exit reaches nothing behind the entry", flush=True)
+    for name in ("awg direct", "gre"):
+        t = api.must("POST", "/v1/tunnels", {"name": name, "entry": "ir", "exit": "ex", **dict(CASES)[name]})
+
+        def up() -> bool:
+            open_ports()
+            return next(bool(r["up"]) for r in api.must("GET", "/v1/routes") if r["id"] == t["id"])
+
+        wait(up, 60, 1)
+        ok, _ = both(20)
+        if check(f"{name}: carries before the other way is tried", ok):
+            links = ns(EX, ["ip", "-o", "-4", "addr"])
+            dev, own = re.search(r"\d+: ((?:kawg|kfg)\S+)\s+inet ([\d.]+)", links).groups()
+            entry = own.rsplit(".", 1)[0] + ".1"
+            # both of these would answer: the firewall of the entry opens the port at its end, the user's machine has none
+            ns(IR, ["iptables", "-A", "INPUT", "-p", "tcp", "--dport", "7070", "-j", "ACCEPT", "-m", "comment", "--comment", "one_way"])
+            ns(EX, ["ip", "route", "replace", "172.31.1.1/32", "dev", dev])
+            if dev.startswith("kawg"):
+                # a server that was taken over sends what it likes into the link
+                key = ns(EX, ["awg", "show", dev, "peers"]).strip()
+                ns(EX, ["awg", "set", dev, "peer", key, "allowed-ips", f"{entry}/32,172.31.1.1/32"])
+            kids = [subprocess.Popen(["ip", "netns", "exec", n, sys.executable, "-I", "-m", "http.server", "7070"], cwd="/run/netns",
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for n in (IR, US)]
+            try:
+                seen, _ = wait(lambda: "7070" in ns(IR, ["ss", "-H", "-lnt"]) and "7070" in ns(US, ["ss", "-H", "-lnt"]), 10)
+                # the user's side does reach the port, so a refusal of the exit is the tunnel's own
+                probe = "import socket,sys; socket.create_connection((sys.argv[1], 7070), 3)"
+                opens = {who: subprocess.run(["ip", "netns", "exec", n, sys.executable, "-I", "-c", probe, host], capture_output=True, timeout=20).returncode == 0
+                         for who, n, host in (("user", US, IR_USER), ("exit to entry", EX, entry), ("exit to user", EX, "172.31.1.1"))}
+                check(f"{name}: the exit starts nothing towards the entry", bool(seen) and opens == {"user": True, "exit to entry": False, "exit to user": False}, json.dumps(opens))
+                check(f"{name}: ping through the link still answers", "1 received" in ns(EX, ["ping", "-c", "1", "-W", "2", entry], ok=False))
+            finally:
+                for k in kids:
+                    k.kill()
+                    k.wait()
+                ns(IR, ["iptables", "-D", "INPUT", "-p", "tcp", "--dport", "7070", "-j", "ACCEPT", "-m", "comment", "--comment", "one_way"])
+                ns(EX, ["ip", "route", "del", "172.31.1.1/32"], ok=False)
+        api.must("DELETE", f"/v1/tunnels/{t['id']}")
+        left, _ = wait(lambda: not leftovers(t["id"]), 30, 1)
+        check(f"{name}: leaves nothing behind", bool(left), leftovers(t["id"]) if not left else "")
+
+
 def self_healing() -> None:
     """What another program (or a reboot of the firewall) breaks in the kernel is put back by the agent itself"""
     print("\n== kernel tunnels heal by themselves", flush=True)
@@ -883,7 +927,7 @@ DEEP = {"tcp reverse, 4 links", "wss reverse, spoofed name, cut hello", "h2 reve
 PARTS: dict[str, tuple[tuple[str, ...], tuple[Callable[[], None], ...]]] = {
     "stream": (("tcp", "wss", "h2"), ()),
     "udp": (("kcp", "hq", "game", "faketcp"), ()),
-    "kernel": (("awg", "nat", "gre"), (self_healing, narrow_route)),
+    "kernel": (("awg", "nat", "gre"), (one_way, self_healing, narrow_route)),
     "whole": ((), (without_controller, strangers, idle)),
     "mixed": ((), (mixed,)),
 }

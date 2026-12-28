@@ -1,5 +1,9 @@
 # STATE
 
+## 4.3.3 — the exit of a kernel tunnel starts nothing towards the entry
+- `awg` (`ENTRY_ISOLATION`): on the entry only answers and ping come in from the tunnel interface, in INPUT and in FORWARD; everything else is dropped. Until now the exit reached every open port of the entry server and the networks behind it. `kfwd` (GRE): INPUT was closed since 3.85, FORWARD is too now. The exit's side stays as it was.
+- The new rules restart an `awg` interface once, when its server is updated. Live: `one_way` in `tunnels_live.py` (part `kernel`).
+
 ## 4.3.2 — signed releases, and a wrong clock is called a wrong clock
 - `agent.rs` (`refusal`): a 401 over the time (`api::CLOCK_ERROR`, more than ±60 s) says that the clocks differ and what to do; it read «the controller does not know this agent any more», which sent people to enroll again.
 - Releases are signed: `scripts/sign.sh` (secret `MINISIGN_SECRET_KEY`, trusted comment `kanki-tunnel <version>`), and without a signature nothing is published. `install.sh` checks it with openssl (`KT_PUBKEY`) and refuses an older release; the panel and its server agents do the same with `TUNNEL_KEY` (panel 4.6.1). A new key goes into both repositories, the panel first. The CI job `signature` tests the check with real signatures and that the secret is the other half of the key.

@@ -408,6 +408,17 @@ fn exit_isolation(s: &AwgSpec) -> Vec<String> {
     v
 }
 
+/// 4.3.3: what an entry lets in from its tunnel interface (same order as `exit_isolation`). Connections go only from
+/// the entry to the exit, so what comes back is answers and ping; everything new is dropped: a foreign server that was
+/// taken over reached the ports of the Iran server through the tunnel, and through it the networks behind it
+const ENTRY_ISOLATION: [&str; 5] = [
+    "INPUT -i %i -j DROP",
+    "INPUT -i %i -p icmp --icmp-type echo-request -j ACCEPT",
+    "INPUT -i %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+    "FORWARD -i %i -j DROP",
+    "FORWARD -i %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+];
+
 /// The directions of an interface in which TCP segments are fitted to its MTU
 const CLAMPED: [&str; 2] = ["-o", "-i"];
 
@@ -451,11 +462,13 @@ pub fn render(s: &AwgSpec) -> String {
             None => del,
         }
     };
-    // let the traffic through the interface
-    both(
-        ipt("-I FORWARD -i %i -j ACCEPT"),
-        ipt("-D FORWARD -i %i -j ACCEPT"),
-    );
+    // let the traffic through the interface (into an entry only answers come: `ENTRY_ISOLATION`)
+    if s.role == "exit" {
+        both(
+            ipt("-I FORWARD -i %i -j ACCEPT"),
+            ipt("-D FORWARD -i %i -j ACCEPT"),
+        );
+    }
     both(
         ipt("-I FORWARD -o %i -j ACCEPT"),
         ipt("-D FORWARD -o %i -j ACCEPT"),
@@ -489,6 +502,9 @@ pub fn render(s: &AwgSpec) -> String {
             both(ipt(&format!("-I {}", r)), ipt(&format!("-D {}", r)));
         }
     } else {
+        for r in ENTRY_ISOLATION {
+            both(ipt(&format!("-I {}", r)), ipt(&format!("-D {}", r)));
+        }
         let any = !s.routes.is_empty()
             || !s.src_routes.is_empty()
             || !s.fwd_tcp.is_empty()
@@ -1130,8 +1146,11 @@ mod tests {
                     .replacen(" -A ", " ", 1)
             );
         }
-        // FORWARD in and out; the entry's MASQUERADE (its DNAT rule names no interface)
-        assert_eq!(NEEDED.map(|t| own_rules(&c, t)), [2, 1]);
+        // FORWARD out and the entry's isolation; its MASQUERADE (its DNAT rule names no interface)
+        assert_eq!(
+            NEEDED.map(|t| own_rules(&c, t)),
+            [1 + ENTRY_ISOLATION.len(), 1]
+        );
     }
 
     /// 4.3: TCP is fitted to the interface's MTU both ways, and the rules go with the interface; the route of the VPN
@@ -1186,8 +1205,7 @@ mod tests {
             ..Default::default()
         };
         let text = render(&s);
-        let filter =
-            "-P FORWARD ACCEPT\n-A FORWARD -o kawg1 -j ACCEPT\n-A FORWARD -i kawg1 -j ACCEPT\n";
+        let filter = "-P FORWARD ACCEPT\n-A FORWARD -i kawg1 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A FORWARD -i kawg1 -j DROP\n-A FORWARD -o kawg1 -j ACCEPT\n-A INPUT -i kawg1 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n-A INPUT -i kawg1 -p icmp -m icmp --icmp-type 8 -j ACCEPT\n-A INPUT -i kawg1 -j DROP\n";
         let nat = "-A POSTROUTING -o kawg1 -j MASQUERADE\n";
         let whole = |filter: Option<&str>, nat: Option<&str>| {
             rules_whole("kawg1", &text, |t| {
@@ -1273,12 +1291,59 @@ mod tests {
             !c.contains("--dport 443 -j ACCEPT")
                 && c.contains("-I FORWARD -i %i -d 10.1.2.3/32 -j ACCEPT")
         );
+        // the answers of what the exit lets in go on both ways
+        assert!(c.contains("-I FORWARD -i %i -j ACCEPT"));
         // the entry DNATs only what is addressed to it
         let e = AwgSpec {
             role: "entry".into(),
             ..s
         };
         assert!(render(&e).contains("-t nat -A PREROUTING -p tcp -m addrtype --dst-type LOCAL --dport 8443 -j DNAT --to-destination 10.88.1.1:443"));
+    }
+
+    /// 4.3.3: the exit reaches nothing of the entry, nor anything behind it: only answers and ping come in
+    #[test]
+    fn an_entry_lets_only_answers_in_from_the_exit() {
+        for more in [
+            AwgSpec::default(),
+            AwgSpec {
+                fwd_tcp: vec!["8443:443".into()],
+                routes: vec!["192.168.50.0/24".into()],
+                src_routes: vec!["10.66.0.0/16".into()],
+                table: 2001,
+                ..Default::default()
+            },
+        ] {
+            let c = render(&AwgSpec {
+                iface: "kawg1".into(),
+                role: "entry".into(),
+                address: "10.88.1.1/30".into(),
+                peer_ip: "10.88.1.2".into(),
+                ..more
+            });
+            for chain in ["INPUT", "FORWARD"] {
+                // inserted at the top one after another: the last one of a chain is checked first
+                let in_order: Vec<&str> = c
+                    .lines()
+                    .filter_map(|l| {
+                        l.strip_prefix("PostUp = ")?
+                            .split_once("|| iptables -w -I ")
+                    })
+                    .filter_map(|(_, r)| r.strip_prefix(chain)?.strip_prefix(" -i %i "))
+                    .filter_map(|r| r.strip_suffix(" || true"))
+                    .collect();
+                assert_eq!(in_order.first(), Some(&"-j DROP"), "{chain}: {in_order:?}");
+                let open: Vec<&&str> = in_order.iter().skip(1).collect();
+                let mut may = vec!["-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"];
+                if chain == "INPUT" {
+                    may.insert(0, "-p icmp --icmp-type echo-request -j ACCEPT");
+                }
+                assert_eq!(open, may.iter().collect::<Vec<_>>(), "{chain}");
+                assert!(c.contains(&format!(
+                    "PostDown = iptables -w -D {chain} -i %i -j DROP || true"
+                )));
+            }
+        }
     }
 
     /// The core of the port-leak fix: a panic that poisons the shared lock must not wedge the

@@ -418,6 +418,27 @@ pub fn rules(w: &FwdSpec, peer: Ipv4Addr) -> Vec<Rule> {
             ]),
         ));
     }
+    if w.gre() {
+        // 4.3.3: only answers come out of the link here; the exit starts nothing towards the networks behind this server
+        let i = w.iface();
+        let answers = "RELATED,ESTABLISHED";
+        out.push((
+            "filter",
+            s(&[
+                "-A",
+                "KFWD-FWD",
+                "-i",
+                &i,
+                "-m",
+                "conntrack",
+                "--ctstate",
+                answers,
+                "-j",
+                "ACCEPT",
+            ]),
+        ));
+        out.push(("filter", s(&["-A", "KFWD-FWD", "-i", &i, "-j", "DROP"])));
+    }
     if let (true, Some(t)) = (w.gre(), target) {
         // a target beyond the exit is reached through the link
         out.push(("route", vec![t.to_string()]));
@@ -1235,6 +1256,18 @@ mod tests {
             !ri.iter()
                 .any(|x| x.contains("KFWD-IN") && x.contains("--dport"))
                 && ri.iter().any(|x| x == "filter -A KFWD-IN -i kfg4 -j DROP")
+        );
+        // ... and nothing but answers goes through it to the networks behind it (4.3.3)
+        let through: Vec<&String> = ri
+            .iter()
+            .filter(|x| x.contains("KFWD-FWD -i kfg4"))
+            .collect();
+        assert_eq!(
+            through,
+            [
+                "filter -A KFWD-FWD -i kfg4 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+                "filter -A KFWD-FWD -i kfg4 -j DROP"
+            ]
         );
     }
 
