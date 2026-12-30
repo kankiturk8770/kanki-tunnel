@@ -9,13 +9,18 @@
 use crate::api::link_protos;
 use crate::tunnel::engine::{parse_ports, Spec};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
+use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const STATE: &str = "/var/lib/kanki-tunnel/fw.json";
 /// the Kanki node's own firewall state (read only)
 const NODE_STATE: &str = "/var/lib/kanki/fw.json";
 const UFW_SECS: u64 = 20;
+/// How long sshd or systemctl may take to say where SSH listens
+const SSH_SECS: u64 = 10;
 
 /// The two states `sync` works with
 struct Files<'a> {
@@ -87,23 +92,106 @@ pub fn wanted(specs: &[Spec]) -> BTreeSet<String> {
     want
 }
 
-/// SSH ports of this machine: 22 and every `Port` in sshd_config
-fn ssh_ports() -> BTreeSet<u16> {
-    let mut v: BTreeSet<u16> = [22].into_iter().collect();
-    match std::fs::read_to_string("/etc/ssh/sshd_config") {
-        Ok(t) => {
-            for l in t.lines() {
-                let mut w = l.split_whitespace();
-                if w.next().is_some_and(|k| k.eq_ignore_ascii_case("port")) {
-                    if let Some(p) = w.next().and_then(|p| p.parse().ok()) {
-                        v.insert(p);
-                    }
-                }
+/// The port of an address with one: `1.2.3.4:2222`, `[::]:2222` (`::`, `fe80::1` or `0.0.0.0` name none)
+fn addr_port(a: &str) -> Option<u16> {
+    let p = match a.strip_prefix('[') {
+        Some(rest) => rest.split_once("]:")?.1,
+        None => {
+            let (host, p) = a.rsplit_once(':')?;
+            if host.contains(':') {
+                return None;
             }
+            p
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => eprintln!("firewall: sshd_config: {}", e),
+    };
+    p.parse().ok().filter(|p| *p > 0)
+}
+
+/// The SSH port of one line of sshd_config or of `sshd -T`: `Port 2222`, `port=2222`, `  PORT  2222  # moved`,
+/// `ListenAddress 1.2.3.4:2222` (sshd reads keywords in any case, with whitespace or `=` before the value)
+fn sshd_port(line: &str) -> Option<u16> {
+    let l = line.split('#').next()?.trim();
+    let gap = |c: char| c.is_whitespace() || c == '=';
+    let (k, v) = l.split_once(gap)?;
+    let v = v.trim_start_matches(gap).split_whitespace().next()?;
+    if k.eq_ignore_ascii_case("port") {
+        v.parse().ok().filter(|p| *p > 0)
+    } else if k.eq_ignore_ascii_case("listenaddress") {
+        addr_port(v)
+    } else {
+        None
     }
+}
+
+/// The port of one `Listen=` value of a systemd socket unit: `[::]:2222 (Stream)`, `0.0.0.0:22`, `2222`
+fn socket_port(line: &str) -> Option<u16> {
+    let a = line.split_whitespace().next()?;
+    a.parse()
+        .ok()
+        .filter(|p: &u16| *p > 0)
+        .or_else(|| addr_port(a))
+}
+
+/// The ports sshd's config names in the folder `etc`: `sshd_config` and every file of `sshd_config.d`
+fn ssh_config_ports(etc: &Path) -> BTreeSet<u16> {
+    let mut files = vec![etc.join("sshd_config")];
+    let listed = std::fs::read_dir(etc.join("sshd_config.d")).and_then(|d| {
+        d.map(|e| e.map(|e| e.path()))
+            .collect::<Result<Vec<_>, _>>()
+    });
+    match listed {
+        Ok(more) => files.extend(more),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => eprintln!("firewall: sshd_config.d: {}", e),
+    }
+    let mut v = BTreeSet::new();
+    for f in files {
+        match std::fs::read_to_string(&f) {
+            Ok(t) => v.extend(t.lines().filter_map(sshd_port)),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => eprintln!("firewall: {}: {}", f.display(), e),
+        }
+    }
+    v
+}
+
+/// What `prog args...` says about SSH; None when it is not here or fails. The same failure is logged once: a socket
+/// activated sshd that nobody has used since the start says no every time, and the other ways find its port
+fn ssh_says(prog: &str, args: &[&str]) -> Option<String> {
+    static SAID: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+    if !crate::sys::have(prog) {
+        return None;
+    }
+    let (ok, out) = crate::sys::run(prog, args, SSH_SECS);
+    let why = if ok {
+        String::new()
+    } else {
+        crate::sys::last_line(&out)
+    };
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.insert(prog.into(), why.clone()).unwrap_or_default() != why && !ok {
+        eprintln!("firewall: {} {}: {}", prog, args.join(" "), why);
+    }
+    ok.then_some(out)
+}
+
+/// The SSH ports of this machine, never opened or closed here: 22, what sshd's config files name, what sshd really uses
+/// (`sshd -T`: every Include and Match), and the socket units of a socket activated sshd (Ubuntu 22.10 and later: the
+/// port is the one of ssh.socket)
+fn ssh_ports() -> BTreeSet<u16> {
+    let mut v = ssh_config_ports(Path::new("/etc/ssh"));
+    v.insert(22);
+    let sshd = ssh_says("sshd", &["-T"]).unwrap_or_default();
+    v.extend(sshd.lines().filter_map(sshd_port));
+    let units = [
+        "show",
+        "--property=Listen",
+        "--value",
+        "ssh.socket",
+        "sshd.socket",
+    ];
+    let sockets = ssh_says("systemctl", &units).unwrap_or_default();
+    v.extend(sockets.lines().filter_map(socket_port));
     v
 }
 
@@ -124,7 +212,7 @@ fn read<T: serde::de::DeserializeOwned + Default>(path: &str) -> Option<T> {
         Ok(t) => serde_json::from_str(&t)
             .map(Some)
             .map_err(|e| e.to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     };
     let e = match one(path) {
@@ -160,7 +248,7 @@ fn node_rules(path: &str) -> Option<(BTreeSet<String>, Option<crate::util::FileL
     let lock = match crate::util::FileLock::shared(&format!("{}.lock", path)) {
         Ok(l) => l,
         Err(e) => {
-            if e.kind() != std::io::ErrorKind::WouldBlock {
+            if e.kind() != ErrorKind::WouldBlock {
                 eprintln!("firewall: {}.lock: {}", path, e);
             }
             return None;
@@ -170,17 +258,18 @@ fn node_rules(path: &str) -> Option<(BTreeSet<String>, Option<crate::util::FileL
     Some((n.owners.into_values().flatten().collect(), lock))
 }
 
-/// The state and its good copy (written second: one of the two is always whole)
-fn save(path: &str, st: &State) {
+/// The state and its good copy (written second: one of the two is always whole). false (logged) = not written
+fn save(path: &str, st: &State) -> bool {
     let r = serde_json::to_string(st)
         .map_err(std::io::Error::from)
         .and_then(|t| {
             crate::util::write_private(path, &t)?;
             crate::util::write_private(&backup(path), &t)
         });
-    if let Err(e) = r {
+    if let Err(e) = &r {
         eprintln!("firewall: {}: {}", path, e);
     }
+    r.is_ok()
 }
 
 /// When ufw's switch and its rules were last written: a change means the wanted ports are looked at again
@@ -225,7 +314,8 @@ fn plan(
 }
 
 /// Opens what the specs need and closes what this agent opened and nothing needs any more. true = something is left (ufw
-/// did not answer or did not take a rule, or the node's state is being changed or damaged): to be called again. Blocking.
+/// did not answer or did not take a rule, the node's state is being changed or damaged, or this agent's own could not be
+/// locked or written): to be called again. Blocking.
 fn sync(specs: &[Spec]) -> bool {
     let run = |args: &[&str]| crate::sys::run("ufw", args, UFW_SECS);
     let ufw: Option<Ufw> = if crate::sys::have("ufw") {
@@ -277,17 +367,21 @@ impl Again {
 }
 
 fn sync_in(f: &Files, want: &BTreeSet<String>, ssh: &BTreeSet<u16>, ufw: Option<Ufw>) -> bool {
-    // the state is read, changed and written by one process at a time
-    let lock = std::path::Path::new(f.own)
+    // the state is read, changed and written by one process at a time, and ufw is told nothing without it
+    let lock = Path::new(f.own)
         .parent()
         .map_or(Ok(()), |d| crate::util::shared_dir(&d.to_string_lossy()))
         .and_then(|()| crate::util::FileLock::alone(&format!("{}.lock", f.own)));
-    if let Err(e) = &lock {
-        eprintln!("firewall: the state lock failed: {}", e);
-    }
+    let _lock = match lock {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("firewall: {}.lock: {}: nothing is changed", f.own, e);
+            return true;
+        }
+    };
     // damaged beyond its copy: what was opened before stays open, and the state is written anew
     let known = read(f.own);
-    let whole = known.is_some() && lock.is_ok();
+    let whole = known.is_some();
     let mut st: State = known.unwrap_or_default();
     let node = node_rules(f.node);
     let nobody = BTreeSet::new();
@@ -296,18 +390,20 @@ fn sync_in(f: &Files, want: &BTreeSet<String>, ssh: &BTreeSet<u16>, ufw: Option<
     if !whole || node.is_none() {
         close.clear();
     }
+    // written before ufw is told anything: whoever stops this program half way, the node's guard knows the ports
+    let mut saved = true;
+    if st.want != want || !whole {
+        st.want = want;
+        saved = save(f.own, &st);
+    }
     let Some(ufw) = ufw else {
-        if st.want != want || !whole {
-            st.want = want;
-            save(f.own, &st);
-        }
-        return false;
+        return !saved;
     };
     // (4.3.3: one that was busy for a moment was taken for one that is off: a new tunnel's port stayed closed)
     let active = asked(ufw, &["status"]);
     left |= active.is_none();
     if let Some(status) = active.as_deref().filter(|s| s.contains("Status: active")) {
-        for r in &want {
+        for r in &st.want {
             let open = status
                 .lines()
                 .any(|l| l.split_whitespace().next() == Some(r.as_str()) && l.contains("ALLOW"));
@@ -318,6 +414,8 @@ fn sync_in(f: &Files, want: &BTreeSet<String>, ssh: &BTreeSet<u16>, ufw: Option<
             if asked(ufw, &["allow", r]).is_some() {
                 eprintln!("firewall: opened {}", r);
                 st.opened.insert(r.clone());
+                // noted at once: after a restart a rule that is not would be taken for the owner's, and stay for good
+                saved = save(f.own, &st);
             } else {
                 left = true;
             }
@@ -327,13 +425,15 @@ fn sync_in(f: &Files, want: &BTreeSet<String>, ssh: &BTreeSet<u16>, ufw: Option<
         if asked(ufw, &["delete", "allow", &r]).is_some() {
             eprintln!("firewall: closed {} (no tunnel needs it)", r);
             st.opened.remove(&r);
+            saved = false;
         } else {
             left = true;
         }
     }
-    st.want = want;
-    save(f.own, &st);
-    left
+    if !saved {
+        saved = save(f.own, &st);
+    }
+    left || !saved
 }
 
 #[cfg(test)]
@@ -363,12 +463,79 @@ mod tests {
         assert_eq!(close, vec!["20000/udp".to_string(), "8443/tcp".to_string()]);
     }
 
-    /// A folder with both states, and a ufw that notes what it was told
+    #[test]
+    fn the_ssh_port_of_every_form_of_a_line_is_found() {
+        for l in [
+            "Port 2222",
+            "port=2222",
+            "Port 2222 # moved",
+            "  PORT\t= 2222",
+            "ListenAddress 1.2.3.4:2222",
+            "ListenAddress [::]:2222",
+            "listenaddress=[fe80::1]:2222",
+            "listenaddress ssh.example:2222 rdomain x",
+        ] {
+            assert_eq!(sshd_port(l), Some(2222), "{}", l);
+        }
+        for l in [
+            "",
+            "# Port 2222",
+            "Port",
+            "Port 0",
+            "Port 70000",
+            "Port 22x",
+            "GatewayPorts 2222",
+            "ListenAddress 0.0.0.0",
+            "ListenAddress ::",
+            "ListenAddress fe80::2222",
+            "ListenAddress [::]",
+            "ListenAddress 1.2.3.4:0",
+        ] {
+            assert_eq!(sshd_port(l), None, "{}", l);
+        }
+        for l in [
+            "[::]:2222 (Stream)",
+            "0.0.0.0:2222",
+            "2222",
+            "2222 (Stream)",
+        ] {
+            assert_eq!(socket_port(l), Some(2222), "{}", l);
+        }
+        for l in [
+            "",
+            "/run/ssh.sock (Stream)",
+            "0",
+            "[::] (Stream)",
+            "::1",
+            "65536",
+        ] {
+            assert_eq!(socket_port(l), None, "{}", l);
+        }
+    }
+
+    #[test]
+    fn the_files_beside_sshd_config_name_ssh_ports_too() {
+        let b = Bench::new();
+        assert_eq!(ssh_config_ports(&b.dir), BTreeSet::new(), "no sshd here");
+        std::fs::write(
+            b.dir.join("sshd_config"),
+            "Include x\n#Port 22\nPort 2201\n",
+        )
+        .unwrap();
+        let more = b.dir.join("sshd_config.d");
+        std::fs::create_dir(&more).unwrap();
+        std::fs::write(more.join("50-cloud.conf"), "Port=2202\n").unwrap();
+        std::fs::write(more.join("60-x.conf"), "ListenAddress [::]:2203\n").unwrap();
+        assert_eq!(ssh_config_ports(&b.dir), BTreeSet::from([2201, 2202, 2203]));
+    }
+
+    /// A folder with both states, and a ufw that notes what it was told, and what was on disk then
     struct Bench {
         dir: std::path::PathBuf,
         own: String,
         node: String,
         told: std::cell::RefCell<Vec<String>>,
+        disk: std::cell::RefCell<Vec<State>>,
         /// the first word of what this ufw fails at
         fails: std::cell::Cell<&'static str>,
     }
@@ -382,6 +549,7 @@ mod tests {
                 own: at("fw.json"),
                 node: at("node/fw.json"),
                 told: Default::default(),
+                disk: Default::default(),
                 fails: Default::default(),
                 dir,
             }
@@ -391,6 +559,7 @@ mod tests {
             let ufw = |a: &[&str]| {
                 if a != ["status"] {
                     self.told.borrow_mut().push(a.join(" "));
+                    self.disk.borrow_mut().push(self.state());
                 }
                 (a[0] != self.fails.get(), "Status: active\n".to_string())
             };
@@ -402,10 +571,14 @@ mod tests {
             (left, self.told.take())
         }
 
-        fn opened(&self) -> BTreeSet<String> {
+        fn state(&self) -> State {
             let t = std::fs::read_to_string(&self.own).unwrap();
             assert_eq!(std::fs::read_to_string(backup(&self.own)).unwrap(), t);
-            serde_json::from_str::<State>(&t).unwrap().opened
+            serde_json::from_str(&t).unwrap()
+        }
+
+        fn opened(&self) -> BTreeSet<String> {
+            self.state().opened
         }
     }
 
@@ -462,6 +635,72 @@ mod tests {
         b.fails.set("");
         assert_eq!(b.sync(&[]), (false, vec!["delete allow 443/tcp".into()]));
         assert_eq!(b.opened(), set(&[]));
+    }
+
+    /// Stopped in the middle of its ufw commands, the agent leaves a state that names every port it wants (the node's guard
+    /// keeps them open) and every port it opened (it closes them itself later)
+    #[test]
+    fn the_state_is_on_disk_before_ufw_opens_a_port() {
+        let b = Bench::new();
+        b.sync(&["9000/udp"]);
+        assert_eq!(b.disk.take()[0].want, set(&["9000/udp"]), "the first round");
+        let want = ["443/tcp", "80/tcp", "9000/udp"];
+        b.sync(&want);
+        let disk = b.disk.take();
+        assert!(disk.iter().all(|st| st.want == set(&want)), "{:?}", disk);
+        assert_eq!(disk[0].opened, set(&["9000/udp"]));
+        // it was killed at the second port: the first one is open
+        assert_eq!(disk[1].opened, set(&["443/tcp", "9000/udp"]));
+        assert!(save(&b.own, &disk[1]));
+        let (left, told) = b.sync(&["9000/udp"]);
+        assert!(!left && told.contains(&"delete allow 443/tcp".to_string()));
+        // a damaged state is whole again before the first command too
+        for f in [b.own.clone(), backup(&b.own)] {
+            std::fs::write(f, "").unwrap();
+        }
+        b.disk.take();
+        b.sync(&["81/tcp"]);
+        assert_eq!(b.disk.take()[0].want, set(&["81/tcp"]));
+    }
+
+    #[test]
+    fn without_its_lock_nothing_is_changed_and_the_round_is_left() {
+        let b = Bench::new();
+        assert!(!b.sync(&["443/tcp"]).0);
+        let before = b.state();
+        let lock = format!("{}.lock", b.own);
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        let f = Files {
+            own: &b.own,
+            node: &b.node,
+        };
+        let never = |a: &[&str]| -> (bool, String) { panic!("ufw {:?} without the lock", a) };
+        for want in [&["443/tcp"][..], &["80/tcp"], &[]] {
+            for ufw in [Some(&never as Ufw), None] {
+                assert!(sync_in(&f, &set(want), &BTreeSet::from([22]), ufw));
+                assert_eq!(b.state(), before);
+            }
+        }
+        std::fs::remove_dir(&lock).unwrap();
+        assert!(!b.sync(&["80/tcp"]).0, "it goes on by itself");
+        assert_eq!(b.opened(), set(&["80/tcp"]));
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_written_is_left_for_the_next_round() {
+        let b = Bench::new();
+        std::fs::create_dir(&b.own).unwrap();
+        let f = Files {
+            own: &b.own,
+            node: &b.node,
+        };
+        let ufw = |_: &[&str]| (true, "Status: active\n".to_string());
+        for ufw in [Some(&ufw as Ufw), None] {
+            assert!(sync_in(&f, &set(&["80/tcp"]), &BTreeSet::from([22]), ufw));
+        }
+        std::fs::remove_dir(&b.own).unwrap();
+        assert!(!b.sync(&["80/tcp"]).0);
     }
 
     #[test]

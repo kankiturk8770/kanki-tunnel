@@ -12,7 +12,8 @@
 #
 # The program comes from the GitHub release (KT_REPO, tag KT_TAG) and is checked against its
 # sha256 file and its signature (KT_PUBKEY, a minisign public key: a release of your own needs your own).
-# KT_BIN=/path/to/kanki-tunnel installs a program built or copied by hand instead.
+# KT_BIN=/path/to/kanki-tunnel installs a program built or copied by hand instead (the only way on arm64: the
+# releases are for amd64).
 # GH_TOKEN is needed only while the repository is private.
 set -euo pipefail
 
@@ -99,11 +100,16 @@ need_root() {
   command -v systemctl >/dev/null || die "systemd is required"
 }
 
+# the CPU the releases are built for (only amd64); KT_BIN installs a program built for another one and never asks
 arch() {
-  case "$(uname -m)" in
+  local cpu
+  cpu="$(uname -m)"
+  case "$cpu" in
     x86_64 | amd64) echo amd64 ;;
-    aarch64 | arm64) echo arm64 ;;
-    *) die "unsupported CPU: $(uname -m)" ;;
+    aarch64 | arm64)
+      die "the ready-made releases are only for amd64, this machine is ${cpu}: build it from source (cargo build --release --locked) and run this again with KT_BIN=/path/to/kanki-tunnel"
+      ;;
+    *) die "unsupported CPU: ${cpu}" ;;
   esac
 }
 
@@ -180,8 +186,9 @@ fetch_program() {
     [[ -f "$KT_BIN" ]] || die "KT_BIN=${KT_BIN} is not a file"
     install -m 0755 "$KT_BIN" "$dest"
   else
-    local name
-    name="kanki-tunnel-linux-$(arch)"
+    local cpu name
+    cpu="$(arch)" || exit 1
+    name="kanki-tunnel-linux-${cpu}"
     info "downloading ${name} (${KT_REPO} ${KT_TAG})"
     download "$name" "$TMP/$name" || die "download failed (a private repository needs GH_TOKEN)"
     download "${name}.sha256" "$TMP/${name}.sha256" || die "the checksum file could not be downloaded"

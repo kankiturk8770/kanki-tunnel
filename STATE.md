@@ -1,5 +1,10 @@
 # STATE
 
+## 4.3.4 — the firewall's state is ahead of ufw, and every SSH port is known
+- `fw.rs` (`sync_in`): without the lock of its state (`fw.json.lock`) ufw is told nothing and `fw.json` stays as it is; the round is «left» and `Again` comes back. `want` is on disk before the first ufw command (the panel's guard reads it there), and every opened port is noted in `opened` at once: an agent stopped half way left a port open that it later took for the owner's. A state that could not be written is «left» too.
+- `ssh_ports` finds what the panel's `fw/ssh.rs` finds: `sshd_config` and `sshd_config.d/*` (`Port=`, `ListenAddress host:port`), `sshd -T`, and the socket units (`ssh.socket`). Until now only `Port <n>` in `sshd_config`. The same failure of the two programs is logged once.
+- `install.sh` on arm64 says before any download that the releases are for amd64 and that `KT_BIN=` installs one built from source; it ended in «download failed (a private repository needs GH_TOKEN)». `signature_test.sh` tests both ways.
+
 ## 4.3.3 — the exit of a kernel tunnel starts nothing towards the entry
 - `awg` (`ENTRY_ISOLATION`): on the entry only answers and ping come in from the tunnel interface, in INPUT and in FORWARD; everything else is dropped. Until now the exit reached every open port of the entry server and the networks behind it. `kfwd` (GRE): INPUT was closed since 3.85, FORWARD is too now. The exit's side stays as it was.
 - The new rules restart an `awg` interface once, when its server is updated. Live: `one_way` in `tunnels_live.py` (part `kernel`).

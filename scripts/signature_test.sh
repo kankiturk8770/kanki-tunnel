@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The installer's check of a signature, against real signatures of minisign made with a key of this moment, and what
-# it keeps to go back to.
+# The installer's check of a signature, against real signatures of minisign made with a key of this moment, what it
+# keeps to go back to, and what it says on a CPU without a release.
 # usage: scripts/signature_test.sh   (needs minisign and openssl 3)
 set -euo pipefail
 
@@ -91,4 +91,32 @@ else
   echo "WRONG an update to the same version keeps the way back"
   fails=$((fails + 1))
 fi
+
+# a CPU without a release: said before anything is downloaded; a program of one's own goes in all the same
+cat >"$T/cpu.sh" <<'SH'
+source "$1/lib.sh"
+CPU="$2"
+uname() { echo "$CPU"; }
+curl() { echo "a download was tried" >&2; return 22; }
+BIN="$1/arm" PREV="$1/arm.prev" KT_BIN="$3"
+place_program
+SH
+for cpu in aarch64 arm64; do
+  if bash "$T/cpu.sh" "$T" "$cpu" "" >"$T/out" 2>&1 || [[ -e "$T/arm" ]] \
+    || ! grep -q "only for amd64, this machine is ${cpu}.*KT_BIN=" "$T/out" || grep -q "download" "$T/out"; then
+    echo "WRONG ${cpu} without KT_BIN"
+    cat "$T/out"
+    fails=$((fails + 1))
+  else
+    echo "ok    ${cpu} without KT_BIN$(sed -n 's/^\[x\]/:/p' "$T/out")"
+  fi
+  if bash "$T/cpu.sh" "$T" "$cpu" "$T/v4.3.2" >"$T/out" 2>&1 && cmp -s "$T/arm" "$T/v4.3.2"; then
+    echo "ok    ${cpu} with KT_BIN"
+  else
+    echo "WRONG ${cpu} with KT_BIN"
+    cat "$T/out"
+    fails=$((fails + 1))
+  fi
+  rm -f "$T/arm"
+done
 exit "$((fails > 0))"
