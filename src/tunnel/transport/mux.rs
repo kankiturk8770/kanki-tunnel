@@ -45,7 +45,7 @@ const PING_EVERY: Duration = Duration::from_secs(4);
 pub const QUIET_MS: u64 = 10_000;
 /// ... and after this long it is given up: a TCP connection rides out a longer outage by itself, a UDP one is
 /// made again in a moment
-const DEAD_TCP_MS: u64 = 30_000;
+pub(super) const DEAD_TCP_MS: u64 = 30_000;
 const DEAD_UDP_MS: u64 = 20_000;
 /// One frame that the link did not take for this long: the link is stuck. Longer than a line's short outage or a few
 /// lost packets in a row (5 s of that ended every stream of a healthy link)

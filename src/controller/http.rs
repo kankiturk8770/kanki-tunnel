@@ -20,6 +20,7 @@ use super::db::{self, Agent, DbError};
 use super::quality::Quality;
 use super::specs::specs_for;
 use crate::api::{self, EnrollRequest, SyncRequest, SyncResponse, Tunnel, TunnelInput};
+use crate::sys::Seldom;
 use crate::tunnel::engine::{parse_ports, Status};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
@@ -37,7 +38,10 @@ use std::sync::{Arc, Mutex};
 pub const SYNC_EVERY: u64 = 5;
 /// An agent not heard for this long is offline and its statuses are stale
 pub const ONLINE_SECS: i64 = 30;
-/// Failed admin logins from one address before it is locked out ...
+/// How often a sync writes where and when its agent was heard (seconds; a new address or version at once): what is
+/// shown comes from `live`, to the second
+const SEEN_EVERY: i64 = 60;
+/// Wrong admin keys, join tokens and agent signatures from one address before it is locked out ...
 const MAX_FAILS: u32 = 10;
 /// ... for this long
 const LOCK_SECS: i64 = 600;
@@ -83,6 +87,31 @@ impl Ctl {
         self.now = now;
         self
     }
+
+    /// `a` with the moment it was really last heard: the database has it only every `SEEN_EVERY`
+    fn heard(&self, mut a: Agent) -> Agent {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, _)) = live.get(&a.id) {
+            a.seen_at = a.seen_at.max(*at);
+        }
+        a
+    }
+
+    /// Writes down when every agent was last heard (the controller stops: the next one knows them only from the
+    /// database, and one written a minute ago would be shown offline). Blocking
+    pub fn save_seen(&self) -> db::Res<()> {
+        let live: Vec<(String, i64)> = {
+            let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            live.iter().map(|(id, (at, _))| (id.clone(), *at)).collect()
+        };
+        self.db.with(|c| {
+            let tx = c.transaction()?;
+            for (id, at) in &live {
+                db::seen_at(&tx, id, *at)?;
+            }
+            Ok(tx.commit()?)
+        })
+    }
 }
 
 type St = State<Arc<Ctl>>;
@@ -125,15 +154,15 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         == 0
 }
 
-/// Whether `ip` is locked out: too many wrong admin keys or join tokens from it lately
+/// Whether `ip` is locked out: too many wrong admin keys, join tokens or agent signatures from it lately
 fn locked_out(ctl: &Ctl, ip: IpAddr) -> bool {
     let f = ctl.fails.lock().unwrap_or_else(|e| e.into_inner());
     f.get(&ip)
         .is_some_and(|(n, since)| *n >= MAX_FAILS && (ctl.now)() - since < LOCK_SECS)
 }
 
-/// Counts a wrong admin key or join token from `ip` (a new count once the last one is as old as a lock); how many it
-/// has now
+/// Counts a wrong admin key, join token or agent signature from `ip` (a new count once the last one is as old as a
+/// lock); how many it has now
 fn count_fail(ctl: &Ctl, ip: IpAddr) -> u32 {
     let now = (ctl.now)();
     let mut f = ctl.fails.lock().unwrap_or_else(|e| e.into_inner());
@@ -178,14 +207,24 @@ fn admin(ctl: &Ctl, h: &HeaderMap, ip: IpAddr) -> Result<(), Box<Response>> {
     Err(berr(StatusCode::UNAUTHORIZED, "unauthorized"))
 }
 
-/// Agent check: a signature by an enrolled agent's secret over this very request, fresh and not seen before
+/// Agent check: a signature by an enrolled agent's secret over this very request, fresh and not seen before. The same
+/// lockout as the admin key: an address that goes on with unknown agents or wrong signatures gets no more database
+/// lookups. A wrong clock is told before the lookup and is no failure: that agent is a real one.
 async fn agent_auth(
     ctl: &Arc<Ctl>,
+    ip: IpAddr,
     h: &HeaderMap,
     method: &str,
     path: &str,
     body: &[u8],
 ) -> Result<String, Box<Response>> {
+    static REFUSED: Seldom = Seldom::new();
+    if locked_out(ctl, ip) {
+        return Err(berr(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed attempts, try later",
+        ));
+    }
     let hv = |k: &str| {
         h.get(k)
             .and_then(|v| v.to_str().ok())
@@ -209,13 +248,22 @@ async fn agent_auth(
     }
     let aid = id.clone();
     let secret = blocking(ctl, move |c| db::agent_secret(c, &aid)).await?;
+    let refused = |why: &str| {
+        let n = count_fail(ctl, ip);
+        REFUSED.say(|| {
+            format!(
+                "controller: refused sync as agent {} from {}: {} ({} failures)",
+                id, ip, why, n
+            )
+        });
+        unauthorized()
+    };
     let Some(secret) = secret else {
-        return Err(unauthorized());
+        return Err(refused("no such agent is enrolled"));
     };
     let msg = api::sig_message(method, path, ts, &nonce, body);
     if !api::mac_ok(secret.as_bytes(), &msg, &sig) {
-        eprintln!("controller: bad signature from agent {}", id);
-        return Err(unauthorized());
+        return Err(refused("bad signature"));
     }
     // a replayed request (same nonce in the window) is refused
     let mut n = ctl.nonces.lock().unwrap_or_else(|e| e.into_inner());
@@ -263,6 +311,7 @@ async fn health() -> Response {
 // ------------------------------------------------------------------ agents
 
 fn agent_json(ctl: &Ctl, a: &Agent, tunnels: &[Tunnel]) -> Value {
+    let a = &ctl.heard(a.clone());
     let mut v = serde_json::to_value(a).unwrap_or(Value::Null);
     v["online"] = json!(a.seen_at > 0 && (ctl.now)() - a.seen_at <= ONLINE_SECS);
     v["tunnels"] = json!(tunnels
@@ -345,7 +394,7 @@ fn new_join(id: &str, now: i64, ttl: Option<i64>) -> Result<(String, String, i64
 
 fn join_answer(ctl: &Ctl, a: &Agent, token: &str, exp: i64) -> Value {
     json!({
-        "agent": a,
+        "agent": ctl.heard(a.clone()),
         "join": token,
         "expires": exp,
         "command": format!(
@@ -474,7 +523,7 @@ async fn agent_edit(
     })
     .await
     {
-        Ok(Some(a)) => Json(a).into_response(),
+        Ok(Some(a)) => Json(ctl.heard(a)).into_response(),
         Ok(None) => err(StatusCode::NOT_FOUND, "no such agent"),
         Err(r) => *r,
     }
@@ -852,7 +901,7 @@ async fn sync(
     h: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let id = match agent_auth(&ctl, &h, "POST", "/v1/agent/sync", &body).await {
+    let id = match agent_auth(&ctl, peer.ip(), &h, "POST", "/v1/agent/sync", &body).await {
         Ok(id) => id,
         Err(r) => return *r,
     };
@@ -878,8 +927,15 @@ async fn sync(
         .collect();
     let aid = id.clone();
     let r = blocking(&ctl, move |c| {
-        db::seen(c, &aid, &ip, &version, now)?;
-        Ok((db::agents(c)?, db::tunnels(c)?))
+        let mut agents = db::agents(c)?;
+        // a write per agent every 5 s was most of what the disk did
+        if let Some(a) = agents.iter_mut().find(|a| a.id == aid).filter(|a| {
+            a.seen_ip != ip || a.version != version || (now - a.seen_at).abs() >= SEEN_EVERY
+        }) {
+            db::seen(c, &aid, &ip, &version, now)?;
+            (a.seen_ip, a.version, a.seen_at) = (ip, version, now);
+        }
+        Ok((agents, db::tunnels(c)?))
     })
     .await;
     let (agents, tunnels) = match r {

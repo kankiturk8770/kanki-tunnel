@@ -304,6 +304,15 @@ pub fn seen(c: &Connection, id: &str, ip: &str, version: &str, now: i64) -> Res<
     Ok(())
 }
 
+/// When an agent was last heard, if that is later than what is written
+pub fn seen_at(c: &Connection, id: &str, at: i64) -> Res<()> {
+    c.execute(
+        "UPDATE agents SET seen_at = ?2 WHERE id = ?1 AND seen_at < ?2",
+        params![id, at],
+    )?;
+    Ok(())
+}
+
 pub fn tunnels(c: &Connection) -> Res<Vec<Tunnel>> {
     let mut st = c.prepare("SELECT body FROM tunnels ORDER BY id")?;
     let rows = st

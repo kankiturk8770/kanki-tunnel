@@ -119,7 +119,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         cfg.public_url.clone(),
         pin.clone(),
     ));
-    let app = http::router(ctl).into_make_service_with_connect_info::<SocketAddr>();
+    let app = http::router(ctl.clone()).into_make_service_with_connect_info::<SocketAddr>();
     let listener = tokio::net::TcpListener::bind(cfg.listen)
         .await
         .map_err(|e| format!("listen on {}: {}", cfg.listen, e))?;
@@ -131,6 +131,11 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         pin
     );
     serve(listener, tls, app, crate::util::stop_signal()).await;
+    match tokio::task::spawn_blocking(move || ctl.save_seen()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("controller: when the agents were last heard: {}", e),
+        Err(e) => eprintln!("controller: database task: {}", e),
+    }
     eprintln!("kanki-tunnel controller stopped");
     Ok(())
 }

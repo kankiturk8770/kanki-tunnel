@@ -376,7 +376,9 @@ impl Tunnel {
     }
 
     /// (agent, port, udp) this tunnel takes on its agents: the tunnel's own port on the listener and the
-    /// forwarded ports on the entry. Two enabled tunnels must never take the same one.
+    /// forwarded ports on the entry. An AmneziaWG interface binds its port on both ends, whichever dials, and with
+    /// `wrap` the link beside it takes a port of its own on the listener and one on the entry. Two enabled tunnels must
+    /// never take the same one.
     pub fn needs(&self) -> Vec<(String, u16, bool)> {
         let mut v = vec![];
         let on_entry = |v: &mut Vec<(String, u16, bool)>, tcp: &[String], udp: &[String]| {
@@ -390,13 +392,13 @@ impl Tunnel {
         match self.kind.as_str() {
             "awg" => {
                 if let Some(a) = &self.awg {
+                    v.push((self.entry.clone(), a.port, true));
+                    v.push((self.exit.clone(), a.port, true));
                     if a.wrap {
                         for p in link_protos(&self.transport) {
                             v.push((self.listener().to_string(), self.port, *p));
                         }
                         v.push((self.entry.clone(), a.wrap_port, true));
-                    } else {
-                        v.push((self.listener().to_string(), a.port, true));
                     }
                     on_entry(&mut v, &a.fwd_tcp, &a.fwd_udp);
                 }

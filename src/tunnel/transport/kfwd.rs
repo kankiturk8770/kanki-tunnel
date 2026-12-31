@@ -665,23 +665,21 @@ fn link_mtu(name: &str) -> Option<u16> {
     now.trim().parse().ok()
 }
 
-/// Gives every GRE link the MTU its route has room for: 1476 on a route of less than 1500 was a link that dropped
-/// every full packet. The route is measured once an hour.
-fn fit_links(ready: &[(FwdSpec, Ipv4Addr)]) {
-    for (w, peer) in ready.iter().filter(|(w, _)| w.gre()) {
-        let known = guard().paths.get(peer).copied();
-        let route = match known {
-            Some((m, at)) if at.elapsed() < m.map_or(ROUTE_RETRY, |_| ROUTE_FOR) => m,
-            _ => {
-                let m = super::engine::route_mtu(&peer.to_string());
-                guard().paths.insert(*peer, (m, Instant::now()));
-                m
-            }
-        };
-        let (name, want) = (w.iface(), gre_mtu(route));
-        if link_mtu(&name).is_some_and(|m| m != want) {
-            must("ip", &s(&["link", "set", &name, "mtu", &want.to_string()]));
+/// Gives a GRE link the MTU its route has room for: 1476 on a route of less than 1500 was a link that dropped every
+/// full packet. The route is measured once an hour.
+fn fit_link(w: &FwdSpec, peer: Ipv4Addr) {
+    let known = guard().paths.get(&peer).copied();
+    let route = match known {
+        Some((m, at)) if at.elapsed() < m.map_or(ROUTE_RETRY, |_| ROUTE_FOR) => m,
+        _ => {
+            let m = super::engine::route_mtu(&peer.to_string());
+            guard().paths.insert(peer, (m, Instant::now()));
+            m
         }
+    };
+    let (name, want) = (w.iface(), gre_mtu(route));
+    if link_mtu(&name).is_some_and(|m| m != want) {
+        must("ip", &s(&["link", "set", &name, "mtu", &want.to_string()]));
     }
 }
 
@@ -950,31 +948,59 @@ fn reconcile() {
             })
             .collect(),
     );
-    // delay to the other server: through the link (gre) or straight (nat)
-    for (w, peer) in ready.iter().filter(|(_, p)| !p.is_unspecified()) {
-        let to = if w.gre() {
-            w.peer_inner()
-        } else {
-            peer.to_string()
-        };
-        // three tries: a line that loses packets is not a link that is down
-        let (_, out) = run(
-            "ping",
-            &s(&["-n", "-c", "3", "-i", "0.2", "-W", "1", "--", &to]),
-        );
-        let rtt = super::sys::ping_ms(&out);
-        let mut g = guard();
-        match rtt {
-            Some(v) => {
-                g.rtt.insert(w.tid.clone(), v.max(1));
-            }
-            None => {
-                g.rtt.remove(&w.tid);
-            }
+    // the tunnels run: what is left only measures them, and a server that drops ping costs a second or more each time
+    let newer = || guard().want != want;
+    let measured = unless_newer(
+        ready.iter().filter(|(_, p)| !p.is_unspecified()),
+        newer,
+        |(w, peer)| ping_peer(w, *peer),
+    );
+    // last: measuring a route takes even longer
+    if measured {
+        unless_newer(ready.iter().filter(|(w, _)| w.gre()), newer, |(w, peer)| {
+            fit_link(w, *peer)
+        });
+    }
+}
+
+/// Does `work` for each of `items` as long as nothing `newer` is wanted: a changed tunnel waited until every other one
+/// was measured (4.3.5). false = it stopped, and the next round, which begins right after, does all of them.
+fn unless_newer<T>(
+    items: impl Iterator<Item = T>,
+    newer: impl Fn() -> bool,
+    mut work: impl FnMut(T),
+) -> bool {
+    for i in items {
+        if newer() {
+            return false;
+        }
+        work(i);
+    }
+    true
+}
+
+/// The delay to the other server of `w`: through the link (gre) or straight (nat)
+fn ping_peer(w: &FwdSpec, peer: Ipv4Addr) {
+    let to = if w.gre() {
+        w.peer_inner()
+    } else {
+        peer.to_string()
+    };
+    // two tries: a line that loses a packet is not a link that is down
+    let (_, out) = run(
+        "ping",
+        &s(&["-n", "-c", "2", "-i", "0.2", "-W", "1", "--", &to]),
+    );
+    let rtt = super::sys::ping_ms(&out);
+    let mut g = guard();
+    match rtt {
+        Some(v) => {
+            g.rtt.insert(w.tid.clone(), v.max(1));
+        }
+        None => {
+            g.rtt.remove(&w.tid);
         }
     }
-    // last: measuring a route takes a while, and the links carry already
-    fit_links(&ready);
 }
 
 /// The wanted tunnels are checked again (`set_desired` with the same list: it looks every 15 s at most)
@@ -1359,6 +1385,28 @@ mod tests {
         })
         .is_err());
         assert!(!busy().load(Ordering::SeqCst));
+    }
+
+    /// 4.3.5: the measuring ends with the first tunnel after which another list is wanted, so the change is made now
+    /// and not once every silent server was waited for
+    #[test]
+    fn a_newer_list_is_not_kept_waiting_by_the_pings() {
+        let wanted = std::cell::Cell::new(1);
+        let mut pinged = vec![];
+        let all = unless_newer(
+            ["a", "b", "c", "d"].iter(),
+            || wanted.get() != 1,
+            |t| {
+                pinged.push(*t);
+                // the admin saves a tunnel while the second one is measured
+                if *t == "b" {
+                    wanted.set(2);
+                }
+            },
+        );
+        assert!(!all);
+        assert_eq!(pinged, ["a", "b"]);
+        assert!(unless_newer([1, 2].iter(), || false, |_| {}));
     }
 
     /// 4.3: the link gets what its route has room for; TCP is fitted to it both ways

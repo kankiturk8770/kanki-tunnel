@@ -244,11 +244,13 @@ pub fn build(
     Ok(t)
 }
 
-/// The first port from `AUTO_PORT` up that is free on the listening agent (TCP and UDP)
+/// The first port from `AUTO_PORT` up that is free on the listening agent (TCP and UDP): neither another tunnel's nor
+/// one `t` itself takes there for something else
 fn free_port(t: &Tunnel, others: &[Tunnel]) -> Result<u16, String> {
     let l = t.listener();
     let taken: HashSet<u16> = others
         .iter()
+        .chain([t])
         .flat_map(|o| o.needs())
         .filter(|(a, _, _)| a == l)
         .map(|(_, p, _)| p)
@@ -258,11 +260,10 @@ fn free_port(t: &Tunnel, others: &[Tunnel]) -> Result<u16, String> {
         .ok_or_else(|| "no free port on the listening agent".into())
 }
 
-/// Refuses a tunnel that takes a reserved port or one another enabled tunnel takes on the same agent
-pub fn clash(t: &Tunnel, others: &[Tunnel]) -> Result<(), String> {
-    let mine = t.needs();
+/// What `t` takes on its agents; refuses one that takes a reserved port, or the same port twice
+fn self_clash(t: &Tunnel) -> Result<HashSet<(String, u16, bool)>, String> {
     let mut own = HashSet::new();
-    for n in &mine {
+    for n in t.needs() {
         if RESERVED.contains(&n.1) {
             return Err(format!("port {} is reserved (SSH)", n.1));
         }
@@ -275,6 +276,13 @@ pub fn clash(t: &Tunnel, others: &[Tunnel]) -> Result<(), String> {
             ));
         }
     }
+    Ok(own)
+}
+
+/// Refuses a tunnel whose ports clash with each other (`self_clash`) or with those of another enabled tunnel on the
+/// same agent
+pub fn clash(t: &Tunnel, others: &[Tunnel]) -> Result<(), String> {
+    let own = self_clash(t)?;
     for o in others.iter().filter(|o| o.enabled && o.id != t.id) {
         for n in o.needs() {
             if own.contains(&n) {
@@ -366,6 +374,85 @@ mod tests {
             x.routes = vec!["0.0.0.0/0".into()];
         }
         assert!(build(&i, Some(&b), &[], 101).is_err());
+    }
+
+    /// A wrapped AmneziaWG link over `transport` (the entry listens): the link's port, the interface's, the wrapper's
+    fn wrapped(entry: &str, exit: &str, transport: &str, ports: [u16; 3]) -> TunnelInput {
+        TunnelInput {
+            kind: "awg".into(),
+            entry: entry.into(),
+            exit: exit.into(),
+            transport: transport.into(),
+            port: ports[0],
+            awg: Some(AwgInput {
+                port: ports[1],
+                wrap: true,
+                wrap_port: ports[2],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// 4.3.5: both interfaces of an AmneziaWG link bind its port. Only the wrapper's was checked, so a second link on
+    /// the same server was saved and then failed there («Address already in use»)
+    #[test]
+    fn the_port_of_an_amneziawg_link_is_taken_on_both_ends() {
+        let one = wrapped("ir1", "de1", "hq", [20000, 51900, 41001]);
+        let a = build(&one, None, &[], 1).expect("a valid wrapped link");
+        assert!(self_clash(&a).is_ok() && clash(&a, &[]).is_ok());
+        // a change of it is not in its own way
+        assert!(build(&one, Some(&a), std::slice::from_ref(&a), 2).is_ok());
+        let have = std::slice::from_ref(&a);
+        for (entry, exit, on) in [("ir1", "de2", "ir1"), ("ir2", "de1", "de1")] {
+            let mut two = wrapped(entry, exit, "hq", [20001, 51900, 41002]);
+            let e = build(&two, None, have, 3).expect_err("the same port");
+            assert!(e.contains(&format!("51900/udp on {on} is taken")), "{e}");
+            // the same without a wrapper, whichever side dials
+            for mode in ["reverse", "direct"] {
+                let mut plain = two.clone();
+                plain.mode = mode.into();
+                if let Some(x) = plain.awg.as_mut() {
+                    x.wrap = false;
+                }
+                let e = build(&plain, None, have, 3).expect_err("the same port");
+                assert!(e.contains("51900/udp"), "{mode}: {e}");
+            }
+            if let Some(x) = two.awg.as_mut() {
+                x.port = 51901;
+            }
+            assert!(build(&two, None, have, 4).is_ok());
+        }
+        // other servers: the same port is free there
+        let far = wrapped("ir2", "de2", "hq", [20000, 51900, 41001]);
+        assert!(build(&far, None, have, 5).is_ok());
+    }
+
+    #[test]
+    fn a_wrapped_link_does_not_take_one_port_twice() {
+        // the link and the interface, both UDP on the entry
+        let same = |transport| wrapped("ir1", "de1", transport, [51900, 51900, 41001]);
+        let e = build(&same("hq"), None, &[], 1).expect_err("twice");
+        assert!(e.contains("51900/udp is used twice on ir1"), "{e}");
+        // … or on the exit, when that one listens
+        let mut d = same("kcp");
+        d.mode = "direct".into();
+        let e = build(&d, None, &[], 1).expect_err("twice");
+        assert!(e.contains("51900/udp is used twice on de1"), "{e}");
+        // over TCP the link's port is another one
+        assert!(build(&same("wss"), None, &[], 1).is_ok());
+        // the interface and the wrapper
+        let mut t = build(&same("wss"), None, &[], 1).expect("built");
+        if let Some(a) = t.awg.as_mut() {
+            a.wrap_port = a.port;
+        }
+        assert!(self_clash(&t).is_err() && t.check().is_err());
+        // a port the controller chooses is not the interface's
+        let auto = wrapped("ir1", "de1", "hq", [0, AUTO_PORT, 0]);
+        assert_eq!(
+            build(&auto, None, &[], 1).map(|t| t.port),
+            Ok(AUTO_PORT + 1)
+        );
     }
 
     #[test]

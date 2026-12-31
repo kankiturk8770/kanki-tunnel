@@ -25,6 +25,7 @@
 //! it from Chrome; ALPN, cipher order, HTTP/2 SETTINGS and the request headers do match.
 
 use super::link::{self, BoxIo, Inbox, Raw, Res};
+use super::mux::DEAD_TCP_MS;
 use bytes::Bytes;
 use h2::{RecvStream, SendStream};
 use std::collections::HashMap;
@@ -51,6 +52,12 @@ const CONN_WINDOW: u32 = 15_728_640;
 /// What a stream may have waiting for its connection (h2 keeps 400 KB): everything the link sends later, also a ping,
 /// waits behind it
 const SEND_BUFFER: usize = 128 * 1024;
+/// A client's connection is asked for a sign of life this often, and is dead when none comes within `PING_WAIT`
+const PING_EVERY: Duration = Duration::from_secs(12);
+const PING_WAIT: Duration = Duration::from_secs(5);
+// a silent connection is known as dead before its links are given up: they were made again on it otherwise, and stood
+// still until the PING had failed too
+const _: () = assert!((PING_EVERY.as_millis() + PING_WAIT.as_millis()) < DEAD_TCP_MS as u128);
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 
 // ------------------------------------------------------------------ one HTTP/2 stream as a byte stream
@@ -87,10 +94,22 @@ pub struct H2Io {
     /// the rest of the last DATA frame
     chunk: Bytes,
     _guard: Option<StreamGuard>,
+    /// client: `PooledConn::dead` of its connection
+    conn_dead: Option<Arc<AtomicBool>>,
 }
 
-fn io_err(e: h2::Error) -> io::Error {
-    io::Error::other(e)
+/// Whether a stream that ended with `e` says that its connection is no good for new links: the line broke, the other
+/// end closes it (GOAWAY) or broke the protocol. A link the other end put away (CANCEL, NO_ERROR) or had no room for
+/// (REFUSED_STREAM) says nothing about the others on it.
+fn ends_conn(e: &h2::Error) -> bool {
+    use h2::Reason;
+    e.is_io()
+        || e.is_go_away()
+        || (e.is_reset()
+            && !matches!(
+                e.reason(),
+                Some(Reason::CANCEL | Reason::NO_ERROR | Reason::REFUSED_STREAM)
+            ))
 }
 
 impl H2Io {
@@ -100,7 +119,16 @@ impl H2Io {
             send,
             chunk: Bytes::new(),
             _guard: guard,
+            conn_dead: None,
         }
+    }
+
+    /// The error of this stream, noted on its connection when that is broken with it: the next link gets a new one
+    fn failed(&self, e: h2::Error) -> io::Error {
+        if let Some(dead) = self.conn_dead.as_ref().filter(|_| ends_conn(&e)) {
+            dead.store(true, Ordering::Relaxed);
+        }
+        io::Error::other(e)
     }
 }
 
@@ -124,13 +152,13 @@ impl AsyncRead for H2Io {
                 Poll::Pending => return Poll::Pending,
                 // the other side ended the stream: end of file
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(io_err(e))),
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(self.failed(e))),
                 Poll::Ready(Some(Ok(b))) => {
                     if !b.is_empty() {
                         // give the window back right away: we only ever hold one frame (an error: the stream
                         // is gone, and the next poll says so)
                         if let Err(e) = self.recv.flow_control().release_capacity(b.len()) {
-                            return Poll::Ready(Err(io_err(e)));
+                            return Poll::Ready(Err(self.failed(e)));
                         }
                     }
                     self.chunk = b;
@@ -156,7 +184,7 @@ impl AsyncWrite for H2Io {
             match self.send.poll_capacity(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(io_err(e))),
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(self.failed(e))),
                 Poll::Ready(Some(Ok(cap))) => room = cap,
             }
         }
@@ -170,7 +198,7 @@ impl AsyncWrite for H2Io {
             .send_data(Bytes::copy_from_slice(&buf[..n]), false)
         {
             Ok(()) => Poll::Ready(Ok(n)),
-            Err(e) => Poll::Ready(Err(io_err(e))),
+            Err(e) => Poll::Ready(Err(self.failed(e))),
         }
     }
 
@@ -184,7 +212,7 @@ impl AsyncWrite for H2Io {
         match self.send.send_data(Bytes::new(), true) {
             Ok(()) => Poll::Ready(Ok(())),
             Err(e) if e.is_reset() || e.is_go_away() || e.is_io() => Poll::Ready(Ok(())),
-            Err(e) => Poll::Ready(Err(io_err(e))),
+            Err(e) => Poll::Ready(Err(self.failed(e))),
         }
     }
 }
@@ -536,19 +564,18 @@ async fn h2_connect(io: BoxIo) -> Res<Connected> {
         }
         dead2.store(true, Ordering::Relaxed);
     });
-    // 3.85: a PING every 30 s; a connection that does not answer within 10 s is dead (a silently dropped TCP
-    // connection kept taking new links that never opened)
+    // 3.85: a connection that does not answer a PING is dead (a silently dropped TCP connection kept taking new links
+    // that never opened). One that is dead for new links already is asked on: the links it still has go with it
     if let Some(mut pp) = pings {
         let dead3 = dead.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                if dead3.load(Ordering::Relaxed) {
+                tokio::time::sleep(PING_EVERY).await;
+                if driver.is_finished() {
                     return;
                 }
                 if !matches!(
-                    tokio::time::timeout(Duration::from_secs(10), pp.ping(h2::Ping::opaque()))
-                        .await,
+                    tokio::time::timeout(PING_WAIT, pp.ping(h2::Ping::opaque())).await,
                     Ok(Ok(_))
                 ) {
                     dead3.store(true, Ordering::Relaxed);
@@ -706,7 +733,13 @@ async fn open_stream(conn: &PooledConn, host: &str, path: &str, guard: StreamGua
         }
     };
     let resp = match tokio::time::timeout(Duration::from_secs(10), resp).await {
-        Ok(r) => r?,
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            if ends_conn(&e) {
+                conn.dead.store(true, Ordering::Relaxed);
+            }
+            return Err(e.into());
+        }
         Err(_) => {
             conn.dead.store(true, Ordering::Relaxed);
             return Err("HTTP/2 response timeout".into());
@@ -719,7 +752,9 @@ async fn open_stream(conn: &PooledConn, host: &str, path: &str, guard: StreamGua
         )
         .into());
     }
-    Ok(H2Io::new(resp.into_body(), send, Some(guard)))
+    let mut io = H2Io::new(resp.into_body(), send, Some(guard));
+    io.conn_dead = Some(conn.dead.clone());
+    Ok(io)
 }
 
 /// WebSocket upgrade over HTTP/1.1 on a new TLS connection that offers only `http/1.1`.
@@ -932,6 +967,109 @@ mod tests {
             assert_eq!(accepted.load(Ordering::Relaxed), connections, "link {slot}");
         }
         server.abort();
+    }
+
+    /// The client's side of a connection to an HTTP/2 server that answers every stream and then does with it what
+    /// `then` says
+    async fn raw_server(
+        then: impl Fn(h2::server::SendResponse<Bytes>, SendStream<Bytes>) + Send + 'static,
+    ) -> PooledConn {
+        let (c_io, s_io) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let mut b = h2::server::Builder::new();
+            b.enable_connect_protocol();
+            let mut conn = b.handshake::<_, Bytes>(s_io).await.expect("server");
+            while let Some(Ok((_req, mut respond))) = conn.accept().await {
+                let send = respond.send_response(http::Response::new(()), false);
+                then(respond, send.expect("answer"));
+            }
+        });
+        match h2_connect(Box::new(c_io)).await.expect("h2") {
+            Connected::H2(c) => c,
+            _ => panic!("the server must offer extended CONNECT"),
+        }
+    }
+
+    /// 4.3.5: a link that broke with its connection takes that connection out of the pool at once; one the other end
+    /// only put away does not cost the others theirs
+    #[tokio::test]
+    async fn a_broken_stream_ends_its_connection_for_new_links() {
+        use tokio::io::AsyncReadExt;
+        for (reason, dead) in [
+            (h2::Reason::INTERNAL_ERROR, true),
+            (h2::Reason::PROTOCOL_ERROR, true),
+            (h2::Reason::CANCEL, false),
+            (h2::Reason::REFUSED_STREAM, false),
+        ] {
+            let conn = raw_server(move |_, mut send| send.send_reset(reason)).await;
+            let guard = StreamGuard::new(conn.open.clone());
+            // (the reset may come together with the answer)
+            if let Ok(mut io) = open_stream(&conn, "example.com", "/ws", guard).await {
+                assert!(io.read_u8().await.is_err(), "{reason:?}");
+            }
+            assert_eq!(conn.dead.load(Ordering::Relaxed), dead, "{reason:?}");
+        }
+    }
+
+    /// A line that is cut without a word once `cut` is set: what is written goes nowhere, nothing comes
+    struct Cut<T>(T, Arc<AtomicBool>);
+
+    impl<T: AsyncRead + Unpin> AsyncRead for Cut<T> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.1.load(Ordering::Relaxed) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl<T: AsyncWrite + Unpin> AsyncWrite for Cut<T> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.1.load(Ordering::Relaxed) {
+                return Poll::Ready(Ok(buf.len()));
+            }
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    /// 4.3.5: a silent connection is out of the pool before the links on it are given up (`DEAD_TCP_MS`): a link made
+    /// again took it once more and stood still for another 10 s. An idle one that answers stays.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_connection_is_dead_before_its_links_are_made_again() {
+        let (c_io, s_io) = tokio::io::duplex(1 << 16);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<(Raw, String)>(4);
+        tokio::spawn(serve_h2(Box::new(s_io), "p".into(), tx, None));
+        let cut = Arc::new(AtomicBool::new(false));
+        let line: BoxIo = Box::new(Cut(c_io, cut.clone()));
+        let Connected::H2(conn) = h2_connect(line).await.expect("h2") else {
+            panic!("extended CONNECT")
+        };
+        let guard = StreamGuard::new(conn.open.clone());
+        let _link = open_stream(&conn, "example.com", "/ws", guard)
+            .await
+            .expect("stream");
+        tokio::time::sleep(PING_EVERY * 5).await;
+        assert!(!conn.dead.load(Ordering::Relaxed), "it answers");
+        cut.store(true, Ordering::Relaxed);
+        let from = tokio::time::Instant::now();
+        while !conn.dead.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(from.elapsed() < Duration::from_millis(DEAD_TCP_MS));
+        }
     }
 
     /// A plain GET gets the decoy page, not a link.

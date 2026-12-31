@@ -6,7 +6,7 @@ use super::exit_udp::oldest_eighth;
 use super::mux::now_ms;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, UdpSocket};
@@ -72,6 +72,16 @@ fn pause(n: u32, passing: bool) -> Option<Duration> {
     Some(Duration::from_millis(5 << n.min(5)))
 }
 
+/// Users' flows are numbered from 1 up to here, then from 1 again: 0 is no flow, and the numbers above belong to the
+/// tunnel's own checks (`engine::QUALITY_FLOW`, `probe`), whose packets a user's flow would take
+pub(super) const USER_FLOWS: u32 = 0x7FFF_0000;
+
+/// The next number of a user's flow
+fn next_flow(next: &AtomicU32) -> u32 {
+    let after = |n: u32| if n < USER_FLOWS - 1 { n + 1 } else { 1 };
+    next.update(Ordering::Relaxed, Ordering::Relaxed, after)
+}
+
 /// Every UDP flow of one user port: the user's address -> (the flow's number, its last packet (ms))
 struct Flows {
     state: Arc<State>,
@@ -94,14 +104,21 @@ impl Flows {
             let old = oldest_eighth(self.by_user.iter().map(|(a, f)| (*a, f.1)));
             self.forget(old);
         }
-        let id = self.state.next_udp.fetch_add(1, Ordering::Relaxed);
-        self.by_user.insert(from, (id, now));
-        self.state
+        let mut back = self
+            .state
             .shared
             .udp_back
             .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, (self.sock.clone(), from));
+            .unwrap_or_else(|e| e.into_inner());
+        // (after the last number, one a long flow still has is passed over)
+        let id = loop {
+            let id = next_flow(&self.state.next_udp);
+            if !back.contains_key(&id) {
+                break id;
+            }
+        };
+        back.insert(id, (self.sock.clone(), from));
+        self.by_user.insert(from, (id, now));
         id
     }
 
@@ -286,6 +303,24 @@ mod tests {
         // the replies find their users: a flow is entered once, when it begins
         assert_eq!(state.shared.udp_back.read().unwrap().len(), 16);
         serve.abort();
+    }
+
+    /// 4.3.5: after the last number the flows begin at 1 again: never 0, never one of the tunnel's own checks, and never
+    /// one that a user still has
+    #[tokio::test]
+    async fn the_numbers_of_flows_come_round_without_the_reserved_ones() {
+        let state = Arc::new(State::new(Arc::new(Shared::default())));
+        let mut flows = Flows {
+            state: state.clone(),
+            sock: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            by_user: HashMap::new(),
+        };
+        let user = |n: u16| SocketAddr::from(([192, 0, 2, 1], n));
+        assert_eq!([1, 2].map(|n| flows.number(user(n), 0)), [1, 2]);
+        state.next_udp.store(USER_FLOWS - 2, Ordering::Relaxed);
+        let got = [3, 4, 5, 6].map(|n| flows.number(user(n), 0));
+        assert_eq!(got, [USER_FLOWS - 2, USER_FLOWS - 1, 3, 4]);
+        assert_eq!(flows.number(user(1), 9), 1, "a running flow keeps its own");
     }
 
     /// A user port another program held for a while: the status says so until the tunnel has it, not longer

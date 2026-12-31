@@ -763,8 +763,10 @@ fn parse_ping(text: &str) -> Option<(f64, f64)> {
     Some((avg, loss))
 }
 
-/// UDP flow id of the live quality check (the user flows count up from 1, the smart test uses 0x7FFF_FF00)
+/// UDP flow id of the live quality check (the user flows stay under `users::USER_FLOWS`, the smart test uses
+/// 0x7FFF_FF00)
 const QUALITY_FLOW: u32 = 0x7FFF_FE00;
+const _: () = assert!(super::users::USER_FLOWS <= QUALITY_FLOW);
 /// how often the entry measures its tunnel
 pub const QUALITY_EVERY: Duration = Duration::from_secs(60);
 

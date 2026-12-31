@@ -1,5 +1,12 @@
 # STATE
 
+## 4.3.5 — forged syncs are locked out, and a dead HTTP/2 connection is known before it is used again
+- `controller/http.rs` (`agent_auth`): an unknown agent or a wrong signature counts like a wrong admin key (`count_fail`), and a locked address gets 429 before SQLite is asked; a wrong clock is answered first and never counts. The log of refused syncs goes through `Seldom`. It is one lock per address for all doors: an agent that was deleted but still runs locks its own server out of `/v1/enroll` too, for the rest of the 10 minutes.
+- A sync writes `seen_*` only when the address or the version changed or the row is 60 s old (`SEEN_EVERY`, judged by the row itself: nothing to clean up). What the API shows comes from `live` (`Ctl::heard`), and `Ctl::save_seen` writes it down when the controller stops.
+- `Tunnel::needs`: an AmneziaWG interface binds its port on **both** ends, wrapped or not; the panel's `servers/ports.rs` (`tunnel_needs`) says the same (panel 4.6.6). `service::self_clash` is the part of `clash` within one tunnel, and `free_port` passes over the tunnel's own ports.
+- `h2ws.rs`: PING every 12 s, dead after 5 s more: under `DEAD_TCP_MS`, checked at compile time. A stream that broke with its connection (`ends_conn`) takes it out of the pool at once; CANCEL, NO_ERROR and REFUSED_STREAM do not.
+- `kfwd.rs`: the pings and route measurements after a round stop as soon as a newer list is wanted (`unless_newer`). `users.rs`: flow numbers run 1..`USER_FLOWS` and round, never one that is still in use.
+
 ## 4.3.4 — the firewall's state is ahead of ufw, and every SSH port is known
 - `fw.rs` (`sync_in`): without the lock of its state (`fw.json.lock`) ufw is told nothing and `fw.json` stays as it is; the round is «left» and `Again` comes back. `want` is on disk before the first ufw command (the panel's guard reads it there), and every opened port is noted in `opened` at once: an agent stopped half way left a port open that it later took for the owner's. A state that could not be written is «left» too.
 - `ssh_ports` finds what the panel's `fw/ssh.rs` finds: `sshd_config` and `sshd_config.d/*` (`Port=`, `ListenAddress host:port`), `sshd -T`, and the socket units (`ssh.socket`). Until now only `Port <n>` in `sshd_config`. The same failure of the two programs is logged once.
